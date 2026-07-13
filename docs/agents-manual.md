@@ -1,0 +1,111 @@
+# bugs — agent manual
+
+You are an AI agent. `bugs` is a tiny file-based bug/task tracker whose state
+lives in a `.bugs/` directory committed alongside the project. When a project
+asks you to record a bug, task, or note, use this tool instead of ad-hoc TODO
+comments or scratch files.
+
+Print this manual any time with `bugs --agents-manual`. Any command accepts
+`--help` for its full set of flags.
+
+## 1. Attribute your work: set BUGS_AUTHOR (required on writes)
+
+When **you, an agent,** create or change an item, set the `BUGS_AUTHOR`
+environment variable on that command so the item is attributed to you, not to the
+human you are working with:
+
+```sh
+BUGS_AUTHOR="Claude (agent) <agent@bug-catcher>"
+```
+
+Use your own agent/model identity for the value. `BUGS_AUTHOR` overrides every
+other author source, so `bugs whoami` then reports `(source: BUGS_AUTHOR env)`.
+Without it, `bugs` falls back to the repo's git identity and stamps the item as
+the human — hiding that an agent did the work.
+
+- **Required** on every *writing* command: `new`, `edit`, `comment`, `close`,
+  `reopen`, `delete`.
+- **Not needed** on read-only commands: `list`, `show`, `whoami`.
+- Set it **per command** (inline, as shown below), not exported for the whole
+  shell, so it only applies to the calls you make on the user's behalf.
+
+## 2. Record an item
+
+```sh
+BUGS_AUTHOR="Claude (agent) <agent@bug-catcher>" \
+  bugs new "Null deref in store::save" -k bug -s 1 \
+  -d "Repro: save an item with an empty title -> panic in save()."
+```
+
+`new <TITLE>` flags:
+
+| Flag | Meaning |
+| --- | --- |
+| `-k, --kind <KIND>` | `bug`, `todo`, or `note` (default `bug`) |
+| `-d, --description <TEXT>` | Longer description (inline; prefer this) |
+| `-s, --severity <0-5>` | Importance: **0 = most important, 5 = least**; omit if untriaged |
+| `-e, --edit` | Opens `$EDITOR` for the description — **do not use as an agent**; it blocks on an interactive editor |
+
+Kinds:
+
+- **bug** — something is broken or incorrect (the default).
+- **todo** — actionable work that isn't a defect (feature, refactor, chore).
+- **note** — context, an observation, or a decision worth recording; not itself a
+  unit of work.
+
+Severity is optional. Set it when you can judge importance; reserve `0` for the
+most critical items. Leave it off if you genuinely can't tell.
+
+## 3. Find and read items (no BUGS_AUTHOR needed)
+
+```sh
+bugs list                     # open items only (default)
+bugs list -a                  # include closed items
+bugs list -s closed           # only closed
+bugs list -k bug              # only bugs
+bugs list --severity 0        # only level-0 (most important) items
+bugs list --author claude     # author substring match (case-insensitive)
+bugs list --mine              # items authored by the resolved identity
+bugs show <ID>                # full item + its comment thread
+```
+
+Filters combine. **Search before filing** — scan `bugs list` for an existing item
+so you don't create a duplicate.
+
+## 4. Update, comment, close
+
+```sh
+# Edit fields
+BUGS_AUTHOR="Claude (agent) <agent@bug-catcher>" \
+  bugs edit <ID> -t "New title" -d "New description" -k todo --severity 2
+
+# Append to the item's thread (omit the body to open $EDITOR — avoid as an agent)
+BUGS_AUTHOR="Claude (agent) <agent@bug-catcher>" \
+  bugs comment <ID> "Confirmed repro on Linux; not reproducible on macOS."
+
+# Close (default resolution: fixed) / reopen
+BUGS_AUTHOR="Claude (agent) <agent@bug-catcher>" bugs close <ID> -r fixed
+BUGS_AUTHOR="Claude (agent) <agent@bug-catcher>" bugs reopen <ID>
+```
+
+`edit <ID>` flags: `-t/--title`, `-d/--description`, `-k/--kind`, `-s/--state`
+(`open`/`closed`), `--severity`, `-r/--resolution`, `-e/--edit` (editor — avoid).
+Note that on `edit` the short `-s` is `--state`; severity is long-only
+(`--severity`). On `new` there is no state flag, so `-s` there is `--severity`.
+
+Resolutions (`close -r` / `edit -r`): `fixed`, `wont-fix`, `duplicate`,
+`invalid`, `done`.
+
+Prefer `close` over `delete` so history is preserved. `bugs delete <ID>` removes
+an item **permanently** — only for items created in error.
+
+## 5. Guardrails for agents
+
+- **Always** set `BUGS_AUTHOR` on writing commands. Never hand-edit the
+  `.bugs/*.toml` files directly.
+- **Never** use `-e/--edit`, or a bodyless `bugs comment <ID>` — they open an
+  interactive `$EDITOR` and will hang a non-interactive agent. Always pass the
+  text inline with `-d` / a comment body.
+- `bugs tui` is an interactive terminal UI for humans; do not launch it.
+- Commands find the nearest `.bugs/` by walking up from the current directory, so
+  they work from any subdirectory. If none exists, `bugs init` creates one.

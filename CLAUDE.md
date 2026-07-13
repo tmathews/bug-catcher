@@ -23,6 +23,16 @@ distinguishable (`bugs list --author agent` vs `bugs list --mine`).
 Do **not** set `BUGS_AUTHOR` globally or export it for the whole shell — set it
 per-command, so it only applies to the calls you make on the user's behalf.
 
+For the full agent-facing usage guide — recording items, kinds, severity,
+listing, commenting, closing, and the guardrails to follow — run:
+
+```sh
+bugs --agents-manual
+```
+
+Any project that uses `bugs` can point its own `CLAUDE.md`/`AGENTS.md` at that
+command so agents read the manual before filing their first item.
+
 ## Build & test
 
 ```sh

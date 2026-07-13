@@ -1,6 +1,6 @@
 [package]
 name = "bug-catcher"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "A tiny file-based task/bug tracker you can commit alongside your project"
 

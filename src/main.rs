@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use chrono::Utc;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 
 use model::{Item, Kind, Resolution, Severity, State};
 use store::Store;
@@ -21,9 +21,17 @@ use store::Store;
     version
 )]
 struct Cli {
+    /// Print the agent usage manual (for CLAUDE.md/AGENTS.md startup reading) and exit
+    #[arg(long)]
+    agents_manual: bool,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
+
+/// The agent-facing usage manual, embedded at build time and printed by
+/// `bugs --agents-manual`. Kept as a standalone markdown file so it renders on
+/// its own and stays the single source of truth.
+const AGENTS_MANUAL: &str = include_str!("../docs/agents-manual.md");
 
 #[derive(Subcommand)]
 enum Command {
@@ -170,8 +178,18 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
+    if cli.agents_manual {
+        print!("{AGENTS_MANUAL}");
+        return Ok(());
+    }
+    // No subcommand (and no --agents-manual): show the normal help and stop.
+    let Some(command) = cli.command else {
+        Cli::command().print_help().map_err(|e| e.to_string())?;
+        println!();
+        return Ok(());
+    };
     let cwd = env::current_dir().map_err(|e| e.to_string())?;
-    match cli.command {
+    match command {
         Command::Init => cmd_init(&cwd),
         Command::New(args) => cmd_new(&cwd, args),
         Command::List(args) => cmd_list(&cwd, args),

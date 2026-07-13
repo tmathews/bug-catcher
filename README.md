@@ -17,6 +17,7 @@ cargo build --release
 
 ```sh
 bugs init                                   # create .bugs/ in the current dir
+bugs --agents-manual                        # print the agent usage manual, then exit
 
 bugs new "Crash on empty file" -k bug -d "Segfaults on zero-byte files."
 bugs new "Add dark mode" -k todo            # kinds: bug | todo | note
@@ -169,6 +170,16 @@ bugs list --mine            # only what you filed
 
 Pick any recognizable string for the agent — the parenthetical `(agent)` above is
 just a convention that reads well in the truncated author column of `bugs list`.
+
+For agents, the full usage guide is embedded in the binary:
+
+```sh
+bugs --agents-manual
+```
+
+Point a project's `CLAUDE.md` or `AGENTS.md` at that command so an agent reads how
+to record items — kinds, severity, the mandatory `BUGS_AUTHOR`, and the
+interactive-editor commands to avoid — before it files anything.
 
 ## Editor integration
 

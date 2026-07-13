@@ -457,6 +457,7 @@ impl App {
             title,
             description: String::new(),
             author: author::resolve(&self.cwd).field,
+            severity: None,
             state: State::Open,
             resolution: None,
             created_at: now,
@@ -566,7 +567,13 @@ impl App {
                 // custom Display impls that write straight to the formatter.
                 let kind = i.kind.to_string();
                 let id = format!("#{}", i.id);
-                let left = format!("{mark} {id:<3} {kind:<4} {}", i.title);
+                // Two-wide severity cell: "S3" when triaged, blank when not, so
+                // titles stay column-aligned either way.
+                let sev = match i.severity {
+                    Some(s) => format!("S{s}"),
+                    None => "  ".to_string(),
+                };
+                let left = format!("{mark} {id:<3} {kind:<4} {sev} {}", i.title);
                 row_line(left, author::name_of(&i.author), text_width)
             })
             .collect();
@@ -666,6 +673,9 @@ fn detail_text(item: &Item) -> Text<'static> {
     lines.push(Line::from(format!("kind:   {}", item.kind)));
     if !item.author.is_empty() {
         lines.push(Line::from(format!("author: {}", item.author)));
+    }
+    if let Some(s) = item.severity {
+        lines.push(Line::from(format!("severity: {s}  (0 = most important, 5 = least)")));
     }
     if let Some(r) = item.resolution {
         lines.push(Line::from(format!("resolution: {r}")));

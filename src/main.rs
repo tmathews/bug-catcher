@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use chrono::Utc;
 use clap::{Args, Parser, Subcommand};
 
-use model::{Item, Kind, Resolution, State};
+use model::{Item, Kind, Resolution, Severity, State};
 use store::Store;
 
 #[derive(Parser)]
@@ -73,6 +73,9 @@ struct NewArgs {
     /// Longer description
     #[arg(short, long, default_value = "")]
     description: String,
+    /// Importance level 0..=5 (0 = most important, 5 = least; omit for untriaged)
+    #[arg(short, long)]
+    severity: Option<Severity>,
     /// Open $EDITOR to write the description (seeded with --description if given)
     #[arg(short, long)]
     edit: bool,
@@ -95,6 +98,9 @@ struct ListArgs {
     /// Only show items whose author matches this (case-insensitive substring)
     #[arg(long)]
     author: Option<String>,
+    /// Only show items at exactly this importance level (0..=5)
+    #[arg(long)]
+    severity: Option<Severity>,
 }
 
 #[derive(Args)]
@@ -112,6 +118,9 @@ struct EditArgs {
     /// New state: open or closed
     #[arg(short, long)]
     state: Option<State>,
+    /// New importance level 0..=5 (0 = most important, 5 = least)
+    #[arg(long)]
+    severity: Option<Severity>,
     /// New resolution: fixed, wont-fix, duplicate, invalid, done
     #[arg(short, long)]
     resolution: Option<Resolution>,
@@ -221,6 +230,7 @@ fn cmd_new(cwd: &PathBuf, args: NewArgs) -> Result<(), String> {
         title: args.title,
         description,
         author: author::resolve(cwd).field,
+        severity: args.severity,
         state: State::Open,
         resolution: None,
         created_at: now,
@@ -257,6 +267,7 @@ fn cmd_list(cwd: &PathBuf, args: ListArgs) -> Result<(), String> {
             }
         })
         .filter(|i| args.kind.map_or(true, |k| i.kind == k))
+        .filter(|i| args.severity.map_or(true, |s| i.severity == Some(s)))
         .filter(|i| {
             author_query
                 .as_ref()
@@ -287,8 +298,12 @@ fn cmd_list(cwd: &PathBuf, args: ListArgs) -> Result<(), String> {
         // Display impls that write directly to the formatter.
         let id = format!("#{}", i.id);
         let kind = i.kind.to_string();
+        let sev = match i.severity {
+            Some(s) => format!("S{s}"),
+            None => "S-".to_string(),
+        };
         let who = truncate(author::name_of(&i.author), 14);
-        println!("{mark} {id:<4} {kind:<4} {who:<14} {}{}{}", i.title, res, thread);
+        println!("{mark} {id:<4} {kind:<4} {sev:<3} {who:<14} {}{}{}", i.title, res, thread);
     }
     Ok(())
 }
@@ -304,6 +319,9 @@ fn cmd_show(cwd: &PathBuf, id: u64) -> Result<(), String> {
     println!("kind:       {}", item.kind);
     if !item.author.is_empty() {
         println!("author:     {}", item.author);
+    }
+    if let Some(s) = item.severity {
+        println!("severity:   {s}  (0 = most important, 5 = least)");
     }
     if let Some(r) = item.resolution {
         println!("resolution: {r}");
@@ -354,6 +372,10 @@ fn cmd_edit(cwd: &PathBuf, args: EditArgs) -> Result<(), String> {
     }
     if let Some(k) = args.kind {
         item.kind = k;
+        changed = true;
+    }
+    if let Some(sev) = args.severity {
+        item.severity = Some(sev);
         changed = true;
     }
     if let Some(s) = args.state {

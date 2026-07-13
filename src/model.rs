@@ -118,6 +118,66 @@ impl FromStr for Resolution {
     }
 }
 
+/// Importance of an item on a `0..=5` scale, where **0 is the most important**
+/// and 5 the least. Stored as a bare integer in TOML (`severity = 2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Severity(u8);
+
+impl Severity {
+    /// Most important end of the scale.
+    pub const MOST: u8 = 0;
+    /// Least important end of the scale.
+    pub const LEAST: u8 = 5;
+
+    /// Wrap a raw level, rejecting anything outside `0..=5`.
+    pub fn new(level: u8) -> Result<Self, String> {
+        if level <= Self::LEAST {
+            Ok(Severity(level))
+        } else {
+            Err(format!(
+                "severity must be {}..={} (0 = most important), got {level}",
+                Self::MOST,
+                Self::LEAST
+            ))
+        }
+    }
+}
+
+impl fmt::Display for Severity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl FromStr for Severity {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let level: u8 = s.trim().parse().map_err(|_| {
+            format!(
+                "severity must be an integer {}..={} (0 = most important)",
+                Self::MOST,
+                Self::LEAST
+            )
+        })?;
+        Severity::new(level)
+    }
+}
+
+// Serialize/deserialize as a bare integer, validating the range on the way in so
+// a hand-edited file can't smuggle in an out-of-range level.
+impl Serialize for Severity {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u8(self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Severity {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let level = u8::deserialize(deserializer)?;
+        Severity::new(level).map_err(serde::de::Error::custom)
+    }
+}
+
 /// A single entry in an item's comment thread.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Note {
@@ -138,6 +198,9 @@ pub struct Item {
     pub description: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub author: String,
+    /// Importance level; `None` means untriaged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<Severity>,
     #[serde(default)]
     pub state: State,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -20,11 +20,13 @@ bugs init                                   # create .bugs/ in the current dir
 
 bugs new "Crash on empty file" -k bug -d "Segfaults on zero-byte files."
 bugs new "Add dark mode" -k todo            # kinds: bug | todo | note
+bugs new "Data loss on save" -k bug -s 0    # severity 0..5 (0 = most important)
 
 bugs list                                   # open items only
 bugs list --all                             # include closed
 bugs list --kind todo                       # filter by kind
 bugs list --state closed                    # filter by state
+bugs list --severity 0                      # filter by importance level
 bugs list --mine                            # only items you authored
 bugs list --author babbage                  # filter by author (substring)
 
@@ -37,6 +39,7 @@ bugs comment 1                              # ...or omit the body to use $EDITOR
 bugs new "Big bug" --edit                   # write the description in $EDITOR
 bugs edit 1 --edit                          # revise the description in $EDITOR
 bugs edit 2 --title "New title" --description "..."
+bugs edit 2 --severity 1                    # set/change importance level
 bugs close 1 --resolution fixed             # fixed | wont-fix | duplicate | invalid | done
 bugs reopen 1
 bugs delete 3
@@ -58,6 +61,7 @@ id = 1
 kind = "bug"
 title = "Crash on empty file open"
 description = "Segfaults when opening a zero-byte file."
+severity = 0            # 0 (most important) .. 5 (least); omitted if untriaged
 state = "open"          # open | closed
 resolution = "fixed"    # only present once closed
 created_at = "..."
@@ -70,6 +74,22 @@ body = "Reproduced on Linux with an empty .txt"
 
 Commands walk up from the current directory to find the nearest `.bugs/`, so
 they work from any subdirectory of your project.
+
+## Severity
+
+Items carry an optional **severity** (importance) on a `0..=5` scale, where **0 is
+the most important** and **5 the least**. It's optional: an item with no severity
+set is *untriaged*, shown as `S-` in `bugs list` and simply omitted from the item
+file.
+
+```sh
+bugs new "Data loss on save" -k bug -s 0     # -s / --severity, 0 = most important
+bugs edit 7 --severity 2                      # set or change it later
+bugs list --severity 0                        # show only level-0 items
+```
+
+`bugs list` shows the level in an `S0`..`S5` column; `bugs show` spells it out.
+Levels outside `0..=5` (or non-integers) are rejected at the command line.
 
 ## Interactive TUI
 
@@ -121,6 +141,34 @@ bugs config --name "Ada Lovelace" --email "ada@x.io" # set the fallback identity
 The fallback identity is stored in your OS config directory
 (`~/.config/bug-catcher/config.toml` on Linux) — **not** in `.bugs/`, so it never
 gets committed and stays per-machine.
+
+### AI agents
+
+Because `BUGS_AUTHOR` sits at the top of the priority order, an AI agent working
+in a session can stamp its own identity on anything it files, so you can always
+tell agent-authored items and notes from your own. The convention is: **the agent
+sets `BUGS_AUTHOR` on every `bugs` invocation it makes**, while your own commands
+leave it unset and resolve to your git identity as usual.
+
+```sh
+# what the agent runs:
+BUGS_AUTHOR="Claude (agent) <agent@bug-catcher>" bugs new "Null deref in store::save" -k bug
+BUGS_AUTHOR="Claude (agent) <agent@bug-catcher>" bugs comment 4 "Reproduced with a zero-byte file"
+
+# what you run — resolves to your git identity, no env var:
+bugs new "Add dark mode" -k todo
+```
+
+The identity is recorded durably in the item's TOML (`author = "..."`), shown in
+`bugs show`, and filterable:
+
+```sh
+bugs list --author agent    # only what the agent filed
+bugs list --mine            # only what you filed
+```
+
+Pick any recognizable string for the agent — the parenthetical `(agent)` above is
+just a convention that reads well in the truncated author column of `bugs list`.
 
 ## Editor integration
 

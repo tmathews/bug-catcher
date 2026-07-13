@@ -1,0 +1,13 @@
+# Compiled build output
+/target
+
+# rustfmt backup files
+**/*.rs.bk
+
+# Editor / OS cruft
+.DS_Store
+*.swp
+*~
+
+# Note: Cargo.lock IS committed — this crate ships a binary.
+# Note: .bugs/ IS committed — the tracker's data lives alongside the project.

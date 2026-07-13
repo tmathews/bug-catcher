@@ -1,0 +1,472 @@
+mod author;
+mod editor;
+mod model;
+mod store;
+mod tui;
+
+use std::env;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use chrono::Utc;
+use clap::{Args, Parser, Subcommand};
+
+use model::{Item, Kind, Resolution, State};
+use store::Store;
+
+#[derive(Parser)]
+#[command(
+    name = "bugs",
+    about = "A tiny file-based task/bug tracker you can commit alongside your project",
+    version
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Initialize a tracker (.bugs) in the current directory
+    Init,
+    /// Create a new item
+    New(NewArgs),
+    /// List items
+    List(ListArgs),
+    /// Show a single item with its full thread
+    Show { id: u64 },
+    /// Edit an item's fields
+    Edit(EditArgs),
+    /// Add a note to an item's thread (omit the body to open your editor)
+    Comment(CommentArgs),
+    /// Close an item, optionally with a resolution
+    Close(CloseArgs),
+    /// Reopen a closed item
+    Reopen { id: u64 },
+    /// Delete an item permanently
+    Delete { id: u64 },
+    /// Show the resolved author identity and where it comes from
+    Whoami,
+    /// View or set the fallback author identity (stored in your app config dir)
+    Config(ConfigArgs),
+    /// Launch the interactive terminal UI
+    Tui,
+}
+
+#[derive(Args)]
+struct ConfigArgs {
+    /// Set the fallback author name
+    #[arg(long)]
+    name: Option<String>,
+    /// Set the fallback author email
+    #[arg(long)]
+    email: Option<String>,
+}
+
+#[derive(Args)]
+struct NewArgs {
+    /// Short one-line title
+    title: String,
+    /// Kind: bug, todo, or note
+    #[arg(short, long, default_value = "bug")]
+    kind: Kind,
+    /// Longer description
+    #[arg(short, long, default_value = "")]
+    description: String,
+    /// Open $EDITOR to write the description (seeded with --description if given)
+    #[arg(short, long)]
+    edit: bool,
+}
+
+#[derive(Args)]
+struct ListArgs {
+    /// Only show items in this state: open or closed
+    #[arg(short, long)]
+    state: Option<State>,
+    /// Only show items of this kind: bug, todo, or note
+    #[arg(short, long)]
+    kind: Option<Kind>,
+    /// Include closed items (by default only open are shown)
+    #[arg(short, long)]
+    all: bool,
+    /// Only show items you authored (your resolved identity)
+    #[arg(long)]
+    mine: bool,
+    /// Only show items whose author matches this (case-insensitive substring)
+    #[arg(long)]
+    author: Option<String>,
+}
+
+#[derive(Args)]
+struct EditArgs {
+    id: u64,
+    /// New title
+    #[arg(short, long)]
+    title: Option<String>,
+    /// New description
+    #[arg(short, long)]
+    description: Option<String>,
+    /// New kind: bug, todo, or note
+    #[arg(short, long)]
+    kind: Option<Kind>,
+    /// New state: open or closed
+    #[arg(short, long)]
+    state: Option<State>,
+    /// New resolution: fixed, wont-fix, duplicate, invalid, done
+    #[arg(short, long)]
+    resolution: Option<Resolution>,
+    /// Open $EDITOR to revise the description (seeded with the current text)
+    #[arg(short, long)]
+    edit: bool,
+}
+
+#[derive(Args)]
+struct CommentArgs {
+    id: u64,
+    /// Note body; if omitted, your $EDITOR opens to compose it
+    body: Option<String>,
+}
+
+#[derive(Args)]
+struct CloseArgs {
+    id: u64,
+    /// Resolution: fixed, wont-fix, duplicate, invalid, done
+    #[arg(short, long, default_value = "fixed")]
+    resolution: Resolution,
+}
+
+/// Restore the default SIGPIPE behavior so that piping into tools like `head`
+/// terminates us quietly instead of panicking. Rust ignores SIGPIPE by default.
+#[cfg(unix)]
+fn reset_sigpipe() {
+    // Safety: setting a signal disposition to the default handler is sound.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+}
+
+#[cfg(not(unix))]
+fn reset_sigpipe() {}
+
+fn main() -> ExitCode {
+    reset_sigpipe();
+    let cli = Cli::parse();
+    match run(cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(cli: Cli) -> Result<(), String> {
+    let cwd = env::current_dir().map_err(|e| e.to_string())?;
+    match cli.command {
+        Command::Init => cmd_init(&cwd),
+        Command::New(args) => cmd_new(&cwd, args),
+        Command::List(args) => cmd_list(&cwd, args),
+        Command::Show { id } => cmd_show(&cwd, id),
+        Command::Edit(args) => cmd_edit(&cwd, args),
+        Command::Comment(args) => cmd_comment(&cwd, args),
+        Command::Close(args) => cmd_close(&cwd, args),
+        Command::Reopen { id } => cmd_reopen(&cwd, id),
+        Command::Delete { id } => cmd_delete(&cwd, id),
+        Command::Whoami => cmd_whoami(&cwd),
+        Command::Config(args) => cmd_config(&cwd, args),
+        Command::Tui => tui::run(&cwd),
+    }
+}
+
+/// Truncate `s` to at most `max` characters, adding an ellipsis if shortened.
+fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('\u{2026}');
+    out
+}
+
+/// Open an existing tracker or fail with a friendly hint.
+fn open_store(cwd: &PathBuf) -> Result<Store, String> {
+    Store::discover(cwd)
+        .ok_or_else(|| "no tracker found. Run `bugs init` first.".to_string())
+}
+
+fn cmd_init(cwd: &PathBuf) -> Result<(), String> {
+    Store::init(cwd).map_err(|e| e.to_string())?;
+    println!("Initialized empty tracker in {}", cwd.join(store::DATA_DIR).display());
+    Ok(())
+}
+
+fn cmd_new(cwd: &PathBuf, args: NewArgs) -> Result<(), String> {
+    let store = open_store(cwd)?;
+    let id = store.next_id().map_err(|e| e.to_string())?;
+
+    let description = if args.edit {
+        let seed = format!(
+            "{}\n\n# Write the description above. Lines starting with '#' are ignored.\n",
+            args.description
+        );
+        editor::edit_text(&seed, "description.md")?
+    } else {
+        args.description
+    };
+
+    let now = Utc::now();
+    let mut item = Item {
+        id,
+        kind: args.kind,
+        title: args.title,
+        description,
+        author: author::resolve(cwd).field,
+        state: State::Open,
+        resolution: None,
+        created_at: now,
+        updated_at: now,
+        notes: Vec::new(),
+    };
+    store.save(&mut item).map_err(|e| e.to_string())?;
+    println!("Created {} #{}: {}", item.kind, item.id, item.title);
+    Ok(())
+}
+
+fn cmd_list(cwd: &PathBuf, args: ListArgs) -> Result<(), String> {
+    let store = open_store(cwd)?;
+    let items = store.load_all().map_err(|e| e.to_string())?;
+
+    // Build an author query from --author, or from --mine (the resolved
+    // identity, keyed on email when we have one, else the name).
+    let author_query: Option<String> = if let Some(a) = &args.author {
+        Some(a.clone())
+    } else if args.mine {
+        let me = author::resolve(cwd).field;
+        Some(author::email_of(&me).unwrap_or_else(|| author::name_of(&me)).to_string())
+    } else {
+        None
+    };
+
+    let filtered: Vec<&Item> = items
+        .iter()
+        .filter(|i| {
+            // State filter: explicit --state wins; otherwise hide closed unless --all.
+            match args.state {
+                Some(s) => i.state == s,
+                None => args.all || i.state == State::Open,
+            }
+        })
+        .filter(|i| args.kind.map_or(true, |k| i.kind == k))
+        .filter(|i| {
+            author_query
+                .as_ref()
+                .map_or(true, |q| author::matches(&i.author, q))
+        })
+        .collect();
+
+    if filtered.is_empty() {
+        println!("No matching items.");
+        return Ok(());
+    }
+
+    for i in filtered {
+        let mark = match i.state {
+            State::Open => "[ ]",
+            State::Closed => "[x]",
+        };
+        let res = i
+            .resolution
+            .map(|r| format!(" ({r})"))
+            .unwrap_or_default();
+        let thread = if i.notes.is_empty() {
+            String::new()
+        } else {
+            format!(" \u{1f4ac}{}", i.notes.len())
+        };
+        // Bind to Strings first: width specifiers are ignored by custom
+        // Display impls that write directly to the formatter.
+        let id = format!("#{}", i.id);
+        let kind = i.kind.to_string();
+        let who = truncate(author::name_of(&i.author), 14);
+        println!("{mark} {id:<4} {kind:<4} {who:<14} {}{}{}", i.title, res, thread);
+    }
+    Ok(())
+}
+
+fn cmd_show(cwd: &PathBuf, id: u64) -> Result<(), String> {
+    let store = open_store(cwd)?;
+    let item = store
+        .load(id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no item with id {id}"))?;
+
+    println!("#{} {} [{}]", item.id, item.title, item.state);
+    println!("kind:       {}", item.kind);
+    if !item.author.is_empty() {
+        println!("author:     {}", item.author);
+    }
+    if let Some(r) = item.resolution {
+        println!("resolution: {r}");
+    }
+    println!("created:    {}", item.created_at.format("%Y-%m-%d %H:%M"));
+    println!("updated:    {}", item.updated_at.format("%Y-%m-%d %H:%M"));
+    if !item.description.is_empty() {
+        println!("\n{}", item.description);
+    }
+    if !item.notes.is_empty() {
+        println!("\n--- thread ({}) ---", item.notes.len());
+        for note in &item.notes {
+            let who = if note.author.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", note.author)
+            };
+            println!("\n[{}]{}", note.timestamp.format("%Y-%m-%d %H:%M"), who);
+            println!("{}", note.body);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_edit(cwd: &PathBuf, args: EditArgs) -> Result<(), String> {
+    let store = open_store(cwd)?;
+    let mut item = store
+        .load(args.id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no item with id {}", args.id))?;
+
+    let mut changed = false;
+    if let Some(t) = args.title {
+        item.title = t;
+        changed = true;
+    }
+    if let Some(d) = args.description {
+        item.description = d;
+        changed = true;
+    }
+    if args.edit {
+        let seed = format!(
+            "{}\n\n# Edit the description above. Lines starting with '#' are ignored.\n",
+            item.description
+        );
+        item.description = editor::edit_text(&seed, "description.md")?;
+        changed = true;
+    }
+    if let Some(k) = args.kind {
+        item.kind = k;
+        changed = true;
+    }
+    if let Some(s) = args.state {
+        item.state = s;
+        // Clearing back to open drops any stale resolution.
+        if s == State::Open {
+            item.resolution = None;
+        }
+        changed = true;
+    }
+    if let Some(r) = args.resolution {
+        item.resolution = Some(r);
+        changed = true;
+    }
+
+    if !changed {
+        return Err("nothing to edit — pass at least one field to change".to_string());
+    }
+    store.save(&mut item).map_err(|e| e.to_string())?;
+    println!("Updated #{}", item.id);
+    Ok(())
+}
+
+fn cmd_comment(cwd: &PathBuf, args: CommentArgs) -> Result<(), String> {
+    let id = args.id;
+    let store = open_store(cwd)?;
+    let mut item = store
+        .load(id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no item with id {id}"))?;
+
+    let body = match args.body {
+        Some(b) => b,
+        None => {
+            let seed = "\n# Write your note above. Lines starting with '#' are ignored.\n";
+            editor::edit_text(seed, "comment.md")?
+        }
+    };
+    if body.is_empty() {
+        return Err("empty note; nothing added".to_string());
+    }
+
+    item.notes.push(model::Note {
+        timestamp: Utc::now(),
+        author: author::resolve(cwd).field,
+        body,
+    });
+    store.save(&mut item).map_err(|e| e.to_string())?;
+    println!("Added note to #{id} (thread now {} entries)", item.notes.len());
+    Ok(())
+}
+
+fn cmd_close(cwd: &PathBuf, args: CloseArgs) -> Result<(), String> {
+    let store = open_store(cwd)?;
+    let mut item = store
+        .load(args.id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no item with id {}", args.id))?;
+    item.state = State::Closed;
+    item.resolution = Some(args.resolution);
+    store.save(&mut item).map_err(|e| e.to_string())?;
+    println!("Closed #{} ({})", item.id, args.resolution);
+    Ok(())
+}
+
+fn cmd_reopen(cwd: &PathBuf, id: u64) -> Result<(), String> {
+    let store = open_store(cwd)?;
+    let mut item = store
+        .load(id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no item with id {id}"))?;
+    item.state = State::Open;
+    item.resolution = None;
+    store.save(&mut item).map_err(|e| e.to_string())?;
+    println!("Reopened #{id}");
+    Ok(())
+}
+
+fn cmd_delete(cwd: &PathBuf, id: u64) -> Result<(), String> {
+    let store = open_store(cwd)?;
+    if store.delete(id).map_err(|e| e.to_string())? {
+        println!("Deleted #{id}");
+        Ok(())
+    } else {
+        Err(format!("no item with id {id}"))
+    }
+}
+
+fn cmd_whoami(cwd: &PathBuf) -> Result<(), String> {
+    let resolved = author::resolve(cwd);
+    println!("{}", resolved.field);
+    println!("(source: {})", resolved.source);
+    Ok(())
+}
+
+fn cmd_config(cwd: &PathBuf, args: ConfigArgs) -> Result<(), String> {
+    // With a --name/--email flag, update the stored fallback identity.
+    if args.name.is_some() || args.email.is_some() {
+        let mut cfg = author::load_stored();
+        if let Some(name) = args.name {
+            cfg.name = Some(name);
+        }
+        if let Some(email) = args.email {
+            cfg.email = Some(email);
+        }
+        let path = author::save_stored(&cfg)?;
+        println!("Saved fallback identity to {}", path.display());
+    } else if let Some(path) = author::config_path() {
+        println!("Config file: {}", path.display());
+    }
+
+    // Always report what actually resolves right now, and from where.
+    let resolved = author::resolve(cwd);
+    println!("Resolved author: {} (source: {})", resolved.field, resolved.source);
+    Ok(())
+}

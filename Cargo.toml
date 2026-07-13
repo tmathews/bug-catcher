@@ -1,0 +1,20 @@
+[package]
+name = "bug-catcher"
+version = "0.1.0"
+edition = "2021"
+description = "A tiny file-based task/bug tracker you can commit alongside your project"
+
+[[bin]]
+name = "bugs"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "5"
+ratatui = "0.29"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

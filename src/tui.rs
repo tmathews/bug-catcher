@@ -21,10 +21,25 @@ use crate::model::{Item, Kind, Note, Resolution, State};
 use crate::store::Store;
 
 const HELP: &str =
-    "j/k move · / find · n new · e title · E desc · m note · t kind · c close · r reopen · d del · a all · q quit";
+    "j/k move · Tab detail · Space fold · / find · n new · e title · E desc · m note · t kind · c close · r reopen · d del · a all · q quit";
+
+/// Hints shown while the detail pane holds focus.
+const DETAIL_HELP: &str =
+    "j/k scroll · f/b page · g/G top/bottom · Tab/Esc/h back to list · q quit";
+
+/// Accent marking the focused pane — its border and, for the list, the selected
+/// row both wear this color so focus reads at a glance.
+const FOCUS_COLOR: Color = Color::Blue;
 
 /// How long a transient status message shows before reverting to the hints.
 const STATUS_TTL_SECS: u64 = 2;
+
+/// Which pane is accepting navigation keys.
+#[derive(PartialEq)]
+enum Focus {
+    List,
+    Detail,
+}
 
 /// What the UI is currently waiting for.
 enum Mode {
@@ -54,6 +69,16 @@ struct App {
     /// Committed filter query (empty = no filter).
     filter: String,
     mode: Mode,
+    /// Which pane navigation keys drive.
+    focus: Focus,
+    /// Whether the detail pane is shown; when hidden the list spans full width,
+    /// so long titles are readable.
+    show_detail: bool,
+    /// Rows the detail pane is scrolled down by (clamped during render).
+    detail_scroll: u16,
+    /// Visible height of the detail pane's inner area, set during render and
+    /// used to page by a screenful.
+    detail_viewport: u16,
     status: String,
     pending: Option<Effect>,
     quit: bool,
@@ -108,6 +133,10 @@ impl App {
             show_all: false,
             filter: String::new(),
             mode: Mode::Normal,
+            focus: Focus::List,
+            show_detail: true,
+            detail_scroll: 0,
+            detail_viewport: 0,
             status: HELP.into(),
             pending: None,
             quit: false,
@@ -202,7 +231,10 @@ impl App {
 
     fn on_key(&mut self, code: KeyCode) {
         match &self.mode {
-            Mode::Normal => self.on_key_normal(code),
+            Mode::Normal => match self.focus {
+                Focus::List => self.on_key_normal(code),
+                Focus::Detail => self.on_key_detail(code),
+            },
             Mode::NewTitle(_) => self.on_key_new_title(code),
             Mode::EditTitle(_) => self.on_key_edit_title(code),
             Mode::Search(_) => self.on_key_search(code),
@@ -226,11 +258,24 @@ impl App {
             KeyCode::Char('j') | KeyCode::Down => {
                 if self.selected + 1 < self.items.len() {
                     self.selected += 1;
+                    self.detail_scroll = 0;
                 }
             }
             KeyCode::Char('k') | KeyCode::Up => {
-                self.selected = self.selected.saturating_sub(1);
+                if self.selected > 0 {
+                    self.selected -= 1;
+                    self.detail_scroll = 0;
+                }
             }
+            KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
+                // Enter the detail pane, revealing it first if it was folded away.
+                // Only worth it when there's an item to show.
+                if self.selected_id().is_some() {
+                    self.show_detail = true;
+                    self.focus = Focus::Detail;
+                }
+            }
+            KeyCode::Char(' ') => self.toggle_detail(),
             KeyCode::Char('a') => {
                 self.show_all = !self.show_all;
                 self.refresh();
@@ -266,6 +311,50 @@ impl App {
             KeyCode::Char('n') => self.mode = Mode::NewTitle(String::new()),
             _ => {}
         }
+    }
+
+    /// Keys while the detail pane holds focus: scroll it, or hand focus back to
+    /// the list. The scroll offset is clamped to the content during render, so
+    /// the handlers can bump it freely (e.g. `G` just parks at `u16::MAX`).
+    fn on_key_detail(&mut self, code: KeyCode) {
+        // Page by a screenful, leaving one row of overlap for orientation.
+        let page = self.detail_viewport.saturating_sub(1).max(1);
+        match code {
+            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Tab | KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => {
+                self.focus = Focus::List;
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.detail_scroll = self.detail_scroll.saturating_add(1);
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.detail_scroll = self.detail_scroll.saturating_sub(1);
+            }
+            KeyCode::Char('f') | KeyCode::PageDown => {
+                self.detail_scroll = self.detail_scroll.saturating_add(page);
+            }
+            KeyCode::Char('b') | KeyCode::PageUp => {
+                self.detail_scroll = self.detail_scroll.saturating_sub(page);
+            }
+            KeyCode::Char('g') | KeyCode::Home => self.detail_scroll = 0,
+            KeyCode::Char('G') | KeyCode::End => self.detail_scroll = u16::MAX,
+            KeyCode::Char(' ') => self.toggle_detail(),
+            _ => {}
+        }
+    }
+
+    /// Fold the detail pane away (letting the list span full width) or bring it
+    /// back. Focus returns to the list whenever the pane is hidden.
+    fn toggle_detail(&mut self) {
+        self.show_detail = !self.show_detail;
+        if !self.show_detail {
+            self.focus = Focus::List;
+        }
+        self.status = if self.show_detail {
+            "detail shown".into()
+        } else {
+            "detail hidden".into()
+        };
     }
 
     fn on_key_new_title(&mut self, code: KeyCode) {
@@ -538,19 +627,24 @@ impl App {
         }
     }
 
-    fn render(&self, f: &mut Frame) {
+    fn render(&mut self, f: &mut Frame) {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(1), Constraint::Length(1)])
             .split(f.area());
 
-        let panes = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
-            .split(chunks[0]);
+        if self.show_detail {
+            let panes = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+                .split(chunks[0]);
 
-        self.render_list(f, panes[0]);
-        self.render_detail(f, panes[1]);
+            self.render_list(f, panes[0]);
+            self.render_detail(f, panes[1]);
+        } else {
+            // Folded: the list gets the whole row so long titles are readable.
+            self.render_list(f, chunks[0]);
+        }
         self.render_status(f, chunks[1]);
     }
 
@@ -586,14 +680,26 @@ impl App {
             format!(" items ({base})  /{query} ")
         };
 
+        // The selected row is accented while the list has focus, and faded when
+        // focus is in the detail pane so it's obvious which side is live.
+        let focused = self.focus == Focus::List;
+        let highlight = if focused {
+            Style::default()
+                .bg(FOCUS_COLOR)
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::DarkGray)
+        };
+
         let list = List::new(rows)
-            .block(Block::default().borders(Borders::ALL).title(title))
-            .highlight_style(
-                Style::default()
-                    .bg(Color::Blue)
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(pane_border(focused))
+                    .title(title),
             )
+            .highlight_style(highlight)
             .highlight_symbol("▶ ");
 
         let mut state = ListState::default();
@@ -603,20 +709,53 @@ impl App {
         f.render_stateful_widget(list, area, &mut state);
     }
 
-    fn render_detail(&self, f: &mut Frame, area: Rect) {
+    fn render_detail(&mut self, f: &mut Frame, area: Rect) {
         let text = match self.items.get(self.selected) {
             Some(item) => detail_text(item),
             None => Text::from("No items. Press 'n' to create one."),
         };
+
+        // Inner area excludes the block's borders on all four sides.
+        let inner_w = (area.width as usize).saturating_sub(2);
+        let inner_h = area.height.saturating_sub(2);
+        self.detail_viewport = inner_h;
+
+        // How many rows the (word-wrapped) content occupies, and thus how far
+        // down we can scroll before the last line sits at the pane's bottom.
+        let content_rows: usize = text
+            .lines
+            .iter()
+            .map(|line| wrapped_rows(&line_string(line), inner_w))
+            .sum();
+        let max_scroll = (content_rows as u16).saturating_sub(inner_h);
+        self.detail_scroll = self.detail_scroll.min(max_scroll);
+
+        let focused = self.focus == Focus::Detail;
+        // Surface scroll position only when there's something to scroll.
+        let title = if max_scroll > 0 {
+            format!(" detail  [{}/{}] ", self.detail_scroll, max_scroll)
+        } else {
+            " detail ".to_string()
+        };
+
         let detail = Paragraph::new(text)
-            .block(Block::default().borders(Borders::ALL).title(" detail "))
-            .wrap(Wrap { trim: false });
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(pane_border(focused))
+                    .title(title),
+            )
+            .wrap(Wrap { trim: false })
+            .scroll((self.detail_scroll, 0));
         f.render_widget(detail, area);
     }
 
     fn render_status(&self, f: &mut Frame, area: Rect) {
         let cursor = Span::styled("\u{2588}", Style::default().fg(Color::Yellow));
         let line = match &self.mode {
+            // The detail pane has its own navigation keys, so advertise those
+            // while it holds focus instead of the list's hotkeys.
+            Mode::Normal if self.focus == Focus::Detail => Line::from(DETAIL_HELP),
             Mode::Normal => Line::from(self.status.clone()),
             Mode::NewTitle(buf) => Line::from(vec![
                 Span::styled("new title: ", Style::default().fg(Color::Yellow)),
@@ -654,6 +793,51 @@ fn item_matches(i: &Item, query: &str) -> bool {
     )
     .to_lowercase();
     hay.contains(query)
+}
+
+/// Border style for a pane, accented with [`FOCUS_COLOR`] when it holds focus.
+fn pane_border(focused: bool) -> Style {
+    if focused {
+        Style::default()
+            .fg(FOCUS_COLOR)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+    }
+}
+
+/// The plain text of a rendered line, for measuring how it word-wraps.
+fn line_string(line: &Line) -> String {
+    line.spans.iter().map(|s| s.content.as_ref()).collect()
+}
+
+/// How many rows `text` occupies when word-wrapped to `width` columns. A greedy
+/// word wrap that mirrors ratatui's `Wrap { trim: false }` closely enough to
+/// bound the detail pane's scroll offset (over- or under-counting by a row only
+/// leaves a blank line or one unreachable row, never traps content).
+fn wrapped_rows(text: &str, width: usize) -> usize {
+    if width == 0 {
+        return 1;
+    }
+    let mut rows = 1usize;
+    let mut col = 0usize;
+    for (i, word) in text.split(' ').enumerate() {
+        let wlen = word.chars().count();
+        // Every space but the leading one costs a column on the current row.
+        let need = if i == 0 { wlen } else { wlen + 1 };
+        if i > 0 && col + need > width {
+            rows += 1;
+            col = wlen;
+        } else {
+            col += need;
+        }
+        // A single word wider than the pane hard-wraps across several rows.
+        while col > width {
+            rows += 1;
+            col -= width;
+        }
+    }
+    rows
 }
 
 /// Build the multi-line detail view for one item.
@@ -758,4 +942,23 @@ fn truncate(s: &str, max: usize) -> String {
     let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
     out.push('\u{2026}');
     out
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::wrapped_rows;
+
+    #[test]
+    fn wrapping_math() {
+        assert_eq!(wrapped_rows("", 10), 1);
+        assert_eq!(wrapped_rows("short", 10), 1);
+        // exactly fills one row
+        assert_eq!(wrapped_rows("0123456789", 10), 1);
+        // "hello world" = 11 chars at width 10 -> "hello" / "world"
+        assert_eq!(wrapped_rows("hello world", 10), 2);
+        // three words, each wraps
+        assert_eq!(wrapped_rows("aaaa bbbb cccc", 5), 3);
+        // a single word longer than the pane hard-wraps
+        assert_eq!(wrapped_rows("abcdefghijkl", 5), 3); // 12 chars / 5 = 3 rows
+    }
 }

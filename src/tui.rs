@@ -18,10 +18,10 @@ use ratatui::{backend::CrosstermBackend, Frame, Terminal};
 use crate::author;
 use crate::editor;
 use crate::model::{Item, Kind, Note, Resolution, State};
-use crate::store::Store;
+use crate::store::{DirFingerprint, Store};
 
 const HELP: &str =
-    "j/k move · Tab detail · Space fold · / find · n new · e title · E desc · m note · t kind · c close · r reopen · d del · a all · q quit";
+    "j/k move · Tab detail · Space fold · / find · n new · e title · E desc · m note · t kind · c close · r reopen · R reload · d del · a all · q quit";
 
 /// Hints shown while the detail pane holds focus.
 const DETAIL_HELP: &str =
@@ -33,6 +33,11 @@ const FOCUS_COLOR: Color = Color::Blue;
 
 /// How long a transient status message shows before reverting to the hints.
 const STATUS_TTL_SECS: u64 = 2;
+
+/// How often the event loop wakes, when otherwise idle, to check the tracker
+/// directory for external changes and auto-reload. Short enough to feel live,
+/// long enough that the poll cost stays invisible.
+const REFRESH_POLL: Duration = Duration::from_millis(1000);
 
 /// Which pane is accepting navigation keys.
 #[derive(PartialEq)]
@@ -81,6 +86,9 @@ struct App {
     detail_viewport: u16,
     status: String,
     pending: Option<Effect>,
+    /// Fingerprint of the items directory as of our last load, so the event
+    /// loop can spot changes made outside this session and auto-reload.
+    last_fingerprint: DirFingerprint,
     quit: bool,
 }
 
@@ -139,6 +147,7 @@ impl App {
             detail_viewport: 0,
             status: HELP.into(),
             pending: None,
+            last_fingerprint: DirFingerprint::default(),
             quit: false,
         };
         app.refresh();
@@ -156,6 +165,11 @@ impl App {
 
     /// Reload items from disk, applying the open/all and text filters.
     fn reload(&mut self) -> Result<(), String> {
+        // Snapshot the directory state we're about to read, so a later poll only
+        // fires on changes that land *after* this load (including our own saves,
+        // which must not read back as external edits). Captured before the read
+        // so a change racing in mid-load is caught on the next tick, not missed.
+        self.last_fingerprint = self.store.fingerprint();
         let mut items = self.store.load_all().map_err(|e| e.to_string())?;
         if !self.show_all {
             items.retain(|i| i.state == State::Open);
@@ -175,6 +189,20 @@ impl App {
     fn refresh(&mut self) {
         if let Err(e) = self.reload() {
             self.status = format!("error: {e}");
+        }
+    }
+
+    /// Reload but keep the cursor parked on the same item (by id) rather than on
+    /// the same row, so a reload triggered by an external add/delete — where row
+    /// positions may shift — doesn't yank the user's selection to a different
+    /// item. Used by the manual `R` key and the auto-refresh poll.
+    fn reload_keeping_place(&mut self) {
+        let keep = self.selected_id();
+        self.refresh();
+        if let Some(id) = keep {
+            if let Some(pos) = self.items.iter().position(|i| i.id == id) {
+                self.selected = pos;
+            }
         }
     }
 
@@ -204,12 +232,14 @@ impl App {
                 .draw(|f| self.render(f))
                 .map_err(|e| e.to_string())?;
 
-            // Block until input, but wake up in time to expire the status.
+            // Block until input, but wake at least every REFRESH_POLL so we can
+            // pick up external changes, and sooner if a status is due to expire.
             let timeout = expires_at
                 .map(|exp| exp.saturating_duration_since(Instant::now()))
-                .unwrap_or(Duration::from_secs(3600));
+                .map_or(REFRESH_POLL, |t| t.min(REFRESH_POLL));
 
-            if event::poll(timeout).map_err(|e| e.to_string())? {
+            let had_input = event::poll(timeout).map_err(|e| e.to_string())?;
+            if had_input {
                 if let Event::Key(key) = event::read().map_err(|e| e.to_string())? {
                     if key.kind == KeyEventKind::Press {
                         self.on_key(key.code);
@@ -219,8 +249,19 @@ impl App {
                 if let Some(effect) = self.pending.take() {
                     self.handle_effect(terminal, effect);
                 }
-            } else if expires_at.map_or(false, |exp| Instant::now() >= exp) {
-                // Timed out with no input: revert to the hotkey hints.
+            }
+
+            // On every wake — keypress or tick — reload if the tracker directory
+            // changed under us (a CLI edit, another TUI, a pull). Our own saves
+            // already updated the fingerprint via reload(), so they don't match
+            // here and won't cause a redundant reload.
+            if self.store.fingerprint() != self.last_fingerprint {
+                self.reload_keeping_place();
+                self.status = "reloaded (external changes)".into();
+            }
+
+            // Timed out with no input and the status has expired: revert to hints.
+            if !had_input && expires_at.map_or(false, |exp| Instant::now() >= exp) {
                 self.status = HELP.into();
                 armed = None;
                 expires_at = None;
@@ -287,6 +328,10 @@ impl App {
             }
             KeyCode::Char('c') => self.close_selected(),
             KeyCode::Char('r') => self.reopen_selected(),
+            KeyCode::Char('R') => {
+                self.reload_keeping_place();
+                self.status = "reloaded".into();
+            }
             KeyCode::Char('t') => self.cycle_kind(),
             KeyCode::Char('e') => {
                 if let Some(item) = self.items.get(self.selected) {

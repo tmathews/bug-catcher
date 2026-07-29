@@ -140,6 +140,22 @@ be revised anywhere — not just at the end:
 | `Ctrl+W` | delete the word before the cursor |
 | `Ctrl+U` / `Ctrl+K` | delete to the start / end of the line |
 
+### Mouse
+
+| Action | Effect |
+|--------|--------|
+| click a row | select that item and focus the list |
+| click the detail pane | focus it, so `j`/`k`/`f`/`b` scroll the text |
+| wheel over the list | move the selection an item at a time |
+| wheel over the detail pane | scroll the text |
+
+The mouse is ignored while a title or filter prompt is open, so a stray click
+can't move the selection out from under what you're typing.
+
+Because the TUI captures the mouse, your terminal's own click-drag text
+selection needs `Shift` held down while `bugs` is running (`Shift`+drag in most
+terminals). Everything else — scrollback, copy, paste — is unaffected.
+
 ## Authorship
 
 Items and notes record who created them. The author is resolved on write, in

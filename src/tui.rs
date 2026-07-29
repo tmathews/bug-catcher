@@ -4,12 +4,15 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use ratatui::backend::Backend;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
@@ -33,6 +36,10 @@ const FOCUS_COLOR: Color = Color::Blue;
 
 /// How long a transient status message shows before reverting to the hints.
 const STATUS_TTL_SECS: u64 = 2;
+
+/// Rows the detail pane scrolls per wheel notch. The list moves one item per
+/// notch instead, since there the wheel is moving a selection, not a viewport.
+const WHEEL_ROWS: u16 = 3;
 
 /// How often the event loop wakes, when otherwise idle, to check the tracker
 /// directory for external changes and auto-reload. Short enough to feel live,
@@ -248,6 +255,13 @@ struct App {
     /// Visible height of the list's inner area, set during render and used to
     /// page the selection by a screenful.
     list_viewport: u16,
+    /// Scroll offset of the list, owned across frames so the widget's view is
+    /// stable and a click can be mapped back to the item under it.
+    list_state: ListState,
+    /// Where the two panes last rendered, so mouse events can be routed to
+    /// whichever one they land in.
+    list_area: Rect,
+    detail_area: Rect,
     status: String,
     pending: Option<Effect>,
     /// Fingerprint of the items directory as of our last load, so the event
@@ -263,7 +277,7 @@ pub fn run(cwd: &Path) -> Result<(), String> {
 
     enable_raw_mode().map_err(|e| e.to_string())?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen).map_err(|e| e.to_string())?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture).map_err(|e| e.to_string())?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend).map_err(|e| e.to_string())?;
 
@@ -272,7 +286,12 @@ pub fn run(cwd: &Path) -> Result<(), String> {
 
     // Restore the terminal no matter how we exited.
     disable_raw_mode().ok();
-    execute!(terminal.backend_mut(), LeaveAlternateScreen).ok();
+    execute!(
+        terminal.backend_mut(),
+        DisableMouseCapture,
+        LeaveAlternateScreen
+    )
+    .ok();
     terminal.show_cursor().ok();
 
     result
@@ -285,12 +304,23 @@ fn suspend_and_edit<B: Backend + Write>(
     hint: &str,
 ) -> Result<String, String> {
     disable_raw_mode().map_err(|e| e.to_string())?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen).map_err(|e| e.to_string())?;
+    // Release the mouse too, so `$EDITOR` gets its own mouse handling back.
+    execute!(
+        terminal.backend_mut(),
+        DisableMouseCapture,
+        LeaveAlternateScreen
+    )
+    .map_err(|e| e.to_string())?;
 
     let result = editor::edit_text(seed, hint);
 
     enable_raw_mode().map_err(|e| e.to_string())?;
-    execute!(terminal.backend_mut(), EnterAlternateScreen).map_err(|e| e.to_string())?;
+    execute!(
+        terminal.backend_mut(),
+        EnterAlternateScreen,
+        EnableMouseCapture
+    )
+    .map_err(|e| e.to_string())?;
     terminal.clear().map_err(|e| e.to_string())?;
     result
 }
@@ -310,6 +340,9 @@ impl App {
             detail_scroll: 0,
             detail_viewport: 0,
             list_viewport: 0,
+            list_state: ListState::default(),
+            list_area: Rect::default(),
+            detail_area: Rect::default(),
             status: HELP.into(),
             pending: None,
             last_fingerprint: DirFingerprint::default(),
@@ -405,10 +438,10 @@ impl App {
 
             let had_input = event::poll(timeout).map_err(|e| e.to_string())?;
             if had_input {
-                if let Event::Key(key) = event::read().map_err(|e| e.to_string())? {
-                    if key.kind == KeyEventKind::Press {
-                        self.on_key(key);
-                    }
+                match event::read().map_err(|e| e.to_string())? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => self.on_key(key),
+                    Event::Mouse(mouse) => self.on_mouse(mouse),
+                    _ => {}
                 }
                 // Actions that must suspend the terminal run here, outside draw.
                 if let Some(effect) = self.pending.take() {
@@ -447,6 +480,60 @@ impl App {
             Mode::Search(_) => self.on_key_search(key),
             Mode::ConfirmDelete(_) => self.on_key_confirm(key.code),
         }
+    }
+
+    /// Route a mouse event to whichever pane it landed in. Only Normal mode
+    /// listens: while a prompt is open the keyboard owns the session, and a
+    /// stray click shouldn't move the selection out from under it.
+    fn on_mouse(&mut self, mouse: MouseEvent) {
+        if !matches!(self.mode, Mode::Normal) {
+            return;
+        }
+        // A folded pane is left zero-sized, which no position falls inside.
+        let at = Position::new(mouse.column, mouse.row);
+        let over_list = self.list_area.contains(at);
+        let over_detail = self.detail_area.contains(at);
+
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if over_list {
+                    // Clicking a row selects it; clicking the pane's padding or
+                    // its empty tail just moves focus.
+                    if let Some(index) = self.item_at_row(mouse.row) {
+                        self.select(index);
+                    }
+                    self.focus = Focus::List;
+                } else if over_detail {
+                    self.focus = Focus::Detail;
+                }
+            }
+            // The wheel drives whichever pane it's hovering, focused or not —
+            // that's what makes it feel like a mouse rather than a hotkey.
+            MouseEventKind::ScrollDown if over_list => self.move_selection(1),
+            MouseEventKind::ScrollUp if over_list => self.move_selection(-1),
+            MouseEventKind::ScrollDown if over_detail => {
+                self.detail_scroll = self.detail_scroll.saturating_add(WHEEL_ROWS);
+            }
+            MouseEventKind::ScrollUp if over_detail => {
+                self.detail_scroll = self.detail_scroll.saturating_sub(WHEEL_ROWS);
+            }
+            _ => {}
+        }
+    }
+
+    /// The item index drawn at screen row `row`, if that row holds one. Maps
+    /// through the list's scroll offset, so it stays right once the list is
+    /// long enough to scroll.
+    fn item_at_row(&self, row: u16) -> Option<usize> {
+        // Rows inside the block's borders: the first item sits one row below
+        // the pane's top edge.
+        let first_row = self.list_area.y + 1;
+        let visible = row.checked_sub(first_row)? as usize;
+        if visible >= self.list_viewport as usize {
+            return None; // the bottom border
+        }
+        let index = self.list_state.offset() + visible;
+        (index < self.items.len()).then_some(index)
     }
 
     fn on_key_normal(&mut self, code: KeyCode) {
@@ -864,6 +951,7 @@ impl App {
         } else {
             // Folded: the list gets the whole row so long titles are readable.
             self.render_list(f, chunks[0]);
+            self.detail_area = Rect::default();
         }
         self.render_status(f, chunks[1]);
     }
@@ -873,8 +961,9 @@ impl App {
         // and the two-column highlight symbol reserved on every row.
         let text_width = (area.width as usize).saturating_sub(4);
         // Rows visible between the block's top and bottom borders — what `f`/`b`
-        // page by.
+        // page by, and what a click's row is measured against.
         self.list_viewport = area.height.saturating_sub(2);
+        self.list_area = area;
         let rows: Vec<ListItem> = self
             .items
             .iter()
@@ -925,11 +1014,12 @@ impl App {
             .highlight_style(highlight)
             .highlight_symbol("▶ ");
 
-        let mut state = ListState::default();
-        if !self.items.is_empty() {
-            state.select(Some(self.selected));
-        }
-        f.render_stateful_widget(list, area, &mut state);
+        // The state is kept across frames: the widget scrolls it just far enough
+        // to reveal the selection, and its offset is what turns a clicked screen
+        // row back into an item index.
+        let selection = (!self.items.is_empty()).then_some(self.selected);
+        self.list_state.select(selection);
+        f.render_stateful_widget(list, area, &mut self.list_state);
     }
 
     fn render_detail(&mut self, f: &mut Frame, area: Rect) {
@@ -942,6 +1032,7 @@ impl App {
         let inner_w = (area.width as usize).saturating_sub(2);
         let inner_h = area.height.saturating_sub(2);
         self.detail_viewport = inner_h;
+        self.detail_area = area;
 
         // How many rows the (word-wrapped) content occupies, and thus how far
         // down we can scroll before the last line sits at the pane's bottom.
@@ -1179,7 +1270,7 @@ fn truncate(s: &str, max: usize) -> String {
 }
 
 #[cfg(test)]
-mod list_nav_tests {
+mod list_tests {
     use super::*;
     use std::env;
     use std::fs;
@@ -1289,6 +1380,123 @@ mod list_nav_tests {
         let mut app = app_with("tiny", 10, 0);
         app.on_key_normal(KeyCode::Char('f'));
         assert_eq!(app.selected, 1);
+        done(&app);
+    }
+
+    /// An app laid out as the renderer would leave it: a 10-row list pane on the
+    /// left (8 rows of items between its borders) and a detail pane to its right.
+    fn laid_out(tag: &str, rows: u64) -> App {
+        let mut app = app_with(tag, rows, 8);
+        app.list_area = Rect::new(0, 0, 40, 10);
+        app.detail_area = Rect::new(40, 0, 40, 10);
+        app
+    }
+
+    fn click(app: &mut App, column: u16, row: u16) {
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
+    fn wheel(app: &mut App, kind: MouseEventKind, column: u16, row: u16) {
+        app.on_mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
+    #[test]
+    fn clicking_a_row_selects_it() {
+        let mut app = laid_out("click", 10);
+        app.focus = Focus::Detail;
+        click(&mut app, 5, 1); // first row, just inside the top border
+        assert_eq!(app.selected, 0);
+        assert!(app.focus == Focus::List, "a click moves focus to the list");
+        click(&mut app, 5, 4);
+        assert_eq!(app.selected, 3);
+        done(&app);
+    }
+
+    #[test]
+    fn clicking_maps_through_the_scroll_offset() {
+        let mut app = laid_out("offset", 50);
+        *app.list_state.offset_mut() = 20;
+        click(&mut app, 5, 1);
+        assert_eq!(app.selected, 20, "the top row is the first visible item");
+        click(&mut app, 5, 8);
+        assert_eq!(app.selected, 27);
+        done(&app);
+    }
+
+    #[test]
+    fn clicking_off_a_row_keeps_the_selection() {
+        let mut app = laid_out("chrome", 3);
+        app.selected = 1;
+        app.focus = Focus::Detail;
+        for (col, row) in [(5, 0), (5, 9), (5, 6)] {
+            // top border, bottom border, and the empty tail below item #3
+            click(&mut app, col, row);
+            assert_eq!(app.selected, 1, "click at ({col},{row}) moved the selection");
+            assert!(app.focus == Focus::List);
+            app.focus = Focus::Detail;
+        }
+        done(&app);
+    }
+
+    #[test]
+    fn clicking_the_detail_pane_focuses_it() {
+        let mut app = laid_out("focus", 10);
+        click(&mut app, 60, 5);
+        assert!(app.focus == Focus::Detail);
+        assert_eq!(app.selected, 0, "the detail pane doesn't change the selection");
+        done(&app);
+    }
+
+    #[test]
+    fn the_wheel_drives_the_pane_it_hovers() {
+        let mut app = laid_out("wheel", 10);
+        // Over the list: one item per notch, regardless of which pane has focus.
+        app.focus = Focus::Detail;
+        wheel(&mut app, MouseEventKind::ScrollDown, 5, 5);
+        wheel(&mut app, MouseEventKind::ScrollDown, 5, 5);
+        assert_eq!(app.selected, 2);
+        assert!(app.focus == Focus::Detail, "the wheel doesn't steal focus");
+        wheel(&mut app, MouseEventKind::ScrollUp, 5, 5);
+        assert_eq!(app.selected, 1);
+
+        // Over the detail pane: rows of text, and the selection stays put.
+        wheel(&mut app, MouseEventKind::ScrollDown, 60, 5);
+        assert_eq!(app.detail_scroll, WHEEL_ROWS);
+        assert_eq!(app.selected, 1);
+        wheel(&mut app, MouseEventKind::ScrollUp, 60, 5);
+        assert_eq!(app.detail_scroll, 0);
+        done(&app);
+    }
+
+    #[test]
+    fn a_folded_detail_pane_swallows_nothing() {
+        let mut app = laid_out("folded", 10);
+        // Folded: the list spans the full width and the detail rect is cleared.
+        app.list_area = Rect::new(0, 0, 80, 10);
+        app.detail_area = Rect::default();
+        click(&mut app, 60, 3);
+        assert_eq!(app.selected, 2, "the wide list owns the whole row");
+        assert!(app.focus == Focus::List);
+        done(&app);
+    }
+
+    #[test]
+    fn prompts_ignore_the_mouse() {
+        let mut app = laid_out("prompt", 10);
+        app.mode = Mode::NewTitle(TextInput::default());
+        click(&mut app, 5, 4);
+        wheel(&mut app, MouseEventKind::ScrollDown, 5, 4);
+        assert_eq!(app.selected, 0, "a click must not disturb an open prompt");
         done(&app);
     }
 }

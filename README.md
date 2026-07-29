@@ -114,6 +114,7 @@ j/k move · n new · c close · r reopen · d delete · a all/open · q quit
 | `Tab` / `Enter` or `→` / `l` | open the selected item (focus the detail pane) |
 | `Tab` / `Esc` / `Backspace` or `←` / `h` | leave the detail pane, back to the list |
 | `Space` | switch between split view and single view |
+| `v` | switch the split between side-by-side and stacked |
 | `/` | filter/search: type to narrow the list live (matches id, kind, title, author, description); Enter applies, Esc cancels |
 | `n` | new item (type a title, Enter to save, Esc to cancel) |
 | `e` | edit the selected item's title inline |
@@ -132,16 +133,33 @@ clears it before `Esc`/`q` will quit.
 While the detail pane has focus, `j`/`k`, `f`/`b` and `g`/`G` scroll it instead of
 moving the selection.
 
-### Split view and single view
+### Layouts
 
-`Space` switches between the two layouts, and the choice sticks for the rest of the
+`Space` and `v` shape the screen, and both choices stick for the rest of the
 session:
 
-- **Split** (the default) — list and detail side by side, as above.
+- **Split** (the default) — both panes at once. `v` flips between **side by side**
+  (list left, detail right, as above) and **stacked** (list on top, detail below):
+
+  ```
+  ┌ items (open) ───────────────────────────────────────────────────┐
+  │▶ [ ] #1  bug  Engine loops forever                Ada Lovelace  │
+  │  [ ] #2  todo Bernoulli number demo               Ada Lovelace  │
+  └─────────────────────────────────────────────────────────────────┘
+  ┌ detail ─────────────────────────────────────────────────────────┐
+  │#1 Engine loops forever  [open]                                  │
+  │kind:   bug                                                      │
+  └─────────────────────────────────────────────────────────────────┘
+  ```
+
+  Stacked gives every row the full width, so long titles and authors stop being
+  truncated — handy on a wide terminal.
+
 - **Single** — one pane at a time, full width. The list gets the whole screen while
   you're browsing; open an item with `Tab`/`Enter` and the detail takes the screen
   over; `Tab`/`Esc`/`Backspace` drops you back to the full-width list. Good for
-  narrow terminals, or for reading a long comment thread.
+  narrow terminals, or for reading a long comment thread. Single view remembers
+  which split you came from, and `v` brings that split straight back.
 
 ### Editing keys in the text prompts
 

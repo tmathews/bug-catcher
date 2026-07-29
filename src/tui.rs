@@ -24,11 +24,11 @@ use crate::model::{Item, Kind, Note, Resolution, State};
 use crate::store::{DirFingerprint, Store};
 
 const HELP: &str =
-    "j/k move · f/b page · g/G top/bottom · Tab/Enter open · Space single/split · / find · n new · e title · E desc · m note · t kind · c close · r reopen · R reload · d del · a all · q quit";
+    "j/k move · f/b page · g/G top/bottom · Tab/Enter open · Space single/split · v stack/side · / find · n new · e title · E desc · m note · t kind · c close · r reopen · R reload · d del · a all · q quit";
 
 /// Hints shown while the detail pane holds focus.
 const DETAIL_HELP: &str =
-    "j/k scroll · f/b page · g/G top/bottom · Space single/split · Tab/Esc/Bksp/h back to list · q quit";
+    "j/k scroll · f/b page · g/G top/bottom · Space single/split · v stack/side · Tab/Esc/Bksp/h back to list · q quit";
 
 /// Accent marking the focused pane — its border and, for the list, the selected
 /// row both wear this color so focus reads at a glance.
@@ -53,14 +53,25 @@ enum Focus {
     Detail,
 }
 
-/// How the panes share the screen — a session-level preference, toggled with
-/// Space and deliberately not persisted between runs.
+/// Whether the panes share the screen or take it in turns — a session-level
+/// preference, toggled with Space and deliberately not persisted between runs.
 #[derive(PartialEq)]
 enum ViewMode {
-    /// List and detail side by side (the default).
+    /// Both panes on screen at once (the default).
     Split,
     /// One pane at a time, full width: whichever one has focus.
     Single,
+}
+
+/// Which way a split divides the screen. Kept separately from `ViewMode` so
+/// single view remembers the split you'd chosen when you come back to it.
+#[derive(PartialEq)]
+enum SplitDir {
+    /// List left, detail right (the default).
+    SideBySide,
+    /// List above, detail below — the vertical split, for wide-but-short
+    /// terminals or long titles.
+    Stacked,
 }
 
 /// What the UI is currently waiting for.
@@ -256,6 +267,8 @@ struct App {
     focus: Focus,
     /// Whether the panes share the screen or take it in turns.
     view: ViewMode,
+    /// Which way the panes divide the screen while split.
+    split: SplitDir,
     /// Rows the detail pane is scrolled down by (clamped during render).
     detail_scroll: u16,
     /// Visible height of the detail pane's inner area, set during render and
@@ -346,6 +359,7 @@ impl App {
             mode: Mode::Normal,
             focus: Focus::List,
             view: ViewMode::Split,
+            split: SplitDir::SideBySide,
             detail_scroll: 0,
             detail_viewport: 0,
             list_viewport: 0,
@@ -579,6 +593,7 @@ impl App {
                 }
             }
             KeyCode::Char(' ') => self.toggle_view(),
+            KeyCode::Char('v') => self.toggle_split(),
             KeyCode::Char('a') => {
                 self.show_all = !self.show_all;
                 self.refresh();
@@ -646,6 +661,7 @@ impl App {
             KeyCode::Char('g') | KeyCode::Home => self.detail_scroll = 0,
             KeyCode::Char('G') | KeyCode::End => self.detail_scroll = u16::MAX,
             KeyCode::Char(' ') => self.toggle_view(),
+            KeyCode::Char('v') => self.toggle_split(),
             _ => {}
         }
     }
@@ -675,8 +691,8 @@ impl App {
         self.detail_scroll = 0;
     }
 
-    /// Switch between the side-by-side split and single view. Focus stays where
-    /// it is: under single view it's what decides which pane you're looking at.
+    /// Switch between the split and single view. Focus stays where it is: under
+    /// single view it's what decides which pane you're looking at.
     fn toggle_view(&mut self) {
         self.view = match self.view {
             ViewMode::Split => ViewMode::Single,
@@ -685,6 +701,21 @@ impl App {
         self.status = match self.view {
             ViewMode::Split => "split view".into(),
             ViewMode::Single => "single view".into(),
+        };
+    }
+
+    /// Flip the split between side-by-side and stacked. Asking for a split while
+    /// in single view also brings the split back, so the key always shows its
+    /// work rather than silently changing what Space will do later.
+    fn toggle_split(&mut self) {
+        self.split = match self.split {
+            SplitDir::SideBySide => SplitDir::Stacked,
+            SplitDir::Stacked => SplitDir::SideBySide,
+        };
+        self.view = ViewMode::Split;
+        self.status = match self.split {
+            SplitDir::SideBySide => "split: side by side".into(),
+            SplitDir::Stacked => "split: stacked".into(),
         };
     }
 
@@ -956,8 +987,14 @@ impl App {
         // can't land on a pane that isn't on screen.
         match (&self.view, &self.focus) {
             (ViewMode::Split, _) => {
+                // Side by side divides the columns; stacked divides the rows.
+                // Either way the list takes the smaller share.
+                let direction = match self.split {
+                    SplitDir::SideBySide => Direction::Horizontal,
+                    SplitDir::Stacked => Direction::Vertical,
+                };
                 let panes = Layout::default()
-                    .direction(Direction::Horizontal)
+                    .direction(direction)
                     .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
                     .split(chunks[0]);
 
@@ -1537,6 +1574,70 @@ mod list_tests {
         draw(&mut app);
         assert_eq!(app.list_area.width, 36, "45% of 80 columns");
         assert_eq!(app.detail_area.width, 44);
+        done(&app);
+    }
+
+    #[test]
+    fn a_stacked_split_divides_the_rows() {
+        let mut app = app_with("stacked", 10, 0);
+        app.split = SplitDir::Stacked;
+        draw(&mut app);
+        // Both panes span the width; the list takes the top 45% of the 23 rows
+        // left over once the status line has its own.
+        assert_eq!(app.list_area.width, 80);
+        assert_eq!(app.detail_area.width, 80);
+        assert_eq!(app.list_area.y, 0);
+        assert_eq!(app.list_area.height, 10);
+        assert_eq!(app.detail_area.y, 10, "the detail sits directly below");
+        assert_eq!(app.detail_area.height, 13);
+        done(&app);
+    }
+
+    #[test]
+    fn v_flips_the_split_and_restores_it_from_single_view() {
+        let mut app = app_with("flip", 10, 0);
+        app.on_key_normal(KeyCode::Char('v'));
+        assert!(app.split == SplitDir::Stacked);
+        app.on_key_normal(KeyCode::Char('v'));
+        assert!(app.split == SplitDir::SideBySide);
+
+        // Asking for a split from single view brings the split back.
+        app.view = ViewMode::Single;
+        app.on_key_normal(KeyCode::Char('v'));
+        assert!(app.view == ViewMode::Split);
+        assert!(app.split == SplitDir::Stacked);
+        done(&app);
+    }
+
+    #[test]
+    fn single_view_remembers_the_split_it_came_from() {
+        let mut app = app_with("remember", 10, 0);
+        app.split = SplitDir::Stacked;
+        app.on_key_normal(KeyCode::Char(' ')); // to single
+        draw(&mut app);
+        assert_eq!(app.list_area.width, 80, "single view ignores the split");
+        assert_eq!(app.detail_area, Rect::default());
+
+        app.on_key_normal(KeyCode::Char(' ')); // back to split
+        draw(&mut app);
+        assert_eq!(app.list_area.height, 10, "still stacked, as we left it");
+        assert_eq!(app.detail_area.y, 10);
+        done(&app);
+    }
+
+    #[test]
+    fn clicking_the_lower_pane_of_a_stack_focuses_the_detail() {
+        let mut app = app_with("stack-click", 10, 0);
+        app.split = SplitDir::Stacked;
+        draw(&mut app);
+
+        // Row 3 is inside the list at the top; row 15 is in the detail below.
+        click(&mut app, 40, 3);
+        assert_eq!(app.selected, 2);
+        assert!(app.focus == Focus::List);
+        click(&mut app, 40, 15);
+        assert!(app.focus == Focus::Detail);
+        assert_eq!(app.selected, 2, "the detail pane doesn't move the selection");
         done(&app);
     }
 

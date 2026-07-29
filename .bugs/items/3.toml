@@ -1,0 +1,8 @@
+id = 3
+kind = "todo"
+title = "Should be able to keep details pane collapses between navigation"
+description = ""
+author = "Thomas Mathews <thomas.c.mathews@gmail.com>"
+state = "open"
+created_at = "2026-07-29T17:27:25.963048400Z"
+updated_at = "2026-07-29T17:27:56.507998400Z"

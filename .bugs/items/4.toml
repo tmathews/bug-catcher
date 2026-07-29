@@ -1,0 +1,8 @@
+id = 4
+kind = "bug"
+title = 'Should be able to modify cursor position in "new title"'
+description = ""
+author = "Thomas Mathews <thomas.c.mathews@gmail.com>"
+state = "open"
+created_at = "2026-07-29T17:27:36.428920700Z"
+updated_at = "2026-07-29T17:27:36.470264600Z"

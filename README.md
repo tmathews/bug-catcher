@@ -111,6 +111,9 @@ j/k move · n new · c close · r reopen · d delete · a all/open · q quit
 | `j` / `k` or ↓ / ↑ | move the selection |
 | `f` / `b` or `PageDown` / `PageUp` | move the selection a screenful |
 | `g` / `G` or `Home` / `End` | jump to the first / last item |
+| `Tab` / `Enter` or `→` / `l` | open the selected item (focus the detail pane) |
+| `Tab` / `Esc` / `Backspace` or `←` / `h` | leave the detail pane, back to the list |
+| `Space` | switch between split view and single view |
 | `/` | filter/search: type to narrow the list live (matches id, kind, title, author, description); Enter applies, Esc cancels |
 | `n` | new item (type a title, Enter to save, Esc to cancel) |
 | `e` | edit the selected item's title inline |
@@ -125,6 +128,20 @@ j/k move · n new · c close · r reopen · d delete · a all/open · q quit
 
 Vim-style: `/` starts an incremental filter, and while a filter is active `Esc`
 clears it before `Esc`/`q` will quit.
+
+While the detail pane has focus, `j`/`k`, `f`/`b` and `g`/`G` scroll it instead of
+moving the selection.
+
+### Split view and single view
+
+`Space` switches between the two layouts, and the choice sticks for the rest of the
+session:
+
+- **Split** (the default) — list and detail side by side, as above.
+- **Single** — one pane at a time, full width. The list gets the whole screen while
+  you're browsing; open an item with `Tab`/`Enter` and the detail takes the screen
+  over; `Tab`/`Esc`/`Backspace` drops you back to the full-width list. Good for
+  narrow terminals, or for reading a long comment thread.
 
 ### Editing keys in the text prompts
 

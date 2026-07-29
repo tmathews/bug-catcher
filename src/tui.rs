@@ -24,11 +24,11 @@ use crate::model::{Item, Kind, Note, Resolution, State};
 use crate::store::{DirFingerprint, Store};
 
 const HELP: &str =
-    "j/k move · f/b page · g/G top/bottom · Tab detail · Space fold · / find · n new · e title · E desc · m note · t kind · c close · r reopen · R reload · d del · a all · q quit";
+    "j/k move · f/b page · g/G top/bottom · Tab/Enter open · Space single/split · / find · n new · e title · E desc · m note · t kind · c close · r reopen · R reload · d del · a all · q quit";
 
 /// Hints shown while the detail pane holds focus.
 const DETAIL_HELP: &str =
-    "j/k scroll · f/b page · g/G top/bottom · Tab/Esc/h back to list · q quit";
+    "j/k scroll · f/b page · g/G top/bottom · Space single/split · Tab/Esc/Bksp/h back to list · q quit";
 
 /// Accent marking the focused pane — its border and, for the list, the selected
 /// row both wear this color so focus reads at a glance.
@@ -51,6 +51,16 @@ const REFRESH_POLL: Duration = Duration::from_millis(1000);
 enum Focus {
     List,
     Detail,
+}
+
+/// How the panes share the screen — a session-level preference, toggled with
+/// Space and deliberately not persisted between runs.
+#[derive(PartialEq)]
+enum ViewMode {
+    /// List and detail side by side (the default).
+    Split,
+    /// One pane at a time, full width: whichever one has focus.
+    Single,
 }
 
 /// What the UI is currently waiting for.
@@ -244,9 +254,8 @@ struct App {
     mode: Mode,
     /// Which pane navigation keys drive.
     focus: Focus,
-    /// Whether the detail pane is shown; when hidden the list spans full width,
-    /// so long titles are readable.
-    show_detail: bool,
+    /// Whether the panes share the screen or take it in turns.
+    view: ViewMode,
     /// Rows the detail pane is scrolled down by (clamped during render).
     detail_scroll: u16,
     /// Visible height of the detail pane's inner area, set during render and
@@ -336,7 +345,7 @@ impl App {
             filter: String::new(),
             mode: Mode::Normal,
             focus: Focus::List,
-            show_detail: true,
+            view: ViewMode::Split,
             detail_scroll: 0,
             detail_viewport: 0,
             list_viewport: 0,
@@ -379,6 +388,11 @@ impl App {
         self.items = items;
         if self.selected >= self.items.len() {
             self.selected = self.items.len().saturating_sub(1);
+        }
+        // With nothing to detail, the detail pane has nothing to say — and under
+        // single view it would be the whole screen. Fall back to the list.
+        if self.items.is_empty() {
+            self.focus = Focus::List;
         }
         Ok(())
     }
@@ -557,15 +571,14 @@ impl App {
             KeyCode::Char('b') | KeyCode::PageUp => self.move_selection(-self.list_page()),
             KeyCode::Char('g') | KeyCode::Home => self.select(0),
             KeyCode::Char('G') | KeyCode::End => self.select(usize::MAX),
-            KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
-                // Enter the detail pane, revealing it first if it was folded away.
-                // Only worth it when there's an item to show.
+            KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') | KeyCode::Enter => {
+                // Enter the selected item — which in single view hands the whole
+                // screen to the detail pane. Only worth it when there's an item.
                 if self.selected_id().is_some() {
-                    self.show_detail = true;
                     self.focus = Focus::Detail;
                 }
             }
-            KeyCode::Char(' ') => self.toggle_detail(),
+            KeyCode::Char(' ') => self.toggle_view(),
             KeyCode::Char('a') => {
                 self.show_all = !self.show_all;
                 self.refresh();
@@ -615,7 +628,7 @@ impl App {
         let page = self.detail_viewport.saturating_sub(1).max(1);
         match code {
             KeyCode::Char('q') => self.quit = true,
-            KeyCode::Tab | KeyCode::Esc | KeyCode::Left | KeyCode::Char('h') => {
+            KeyCode::Tab | KeyCode::Esc | KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h') => {
                 self.focus = Focus::List;
             }
             KeyCode::Char('j') | KeyCode::Down => {
@@ -632,7 +645,7 @@ impl App {
             }
             KeyCode::Char('g') | KeyCode::Home => self.detail_scroll = 0,
             KeyCode::Char('G') | KeyCode::End => self.detail_scroll = u16::MAX,
-            KeyCode::Char(' ') => self.toggle_detail(),
+            KeyCode::Char(' ') => self.toggle_view(),
             _ => {}
         }
     }
@@ -662,17 +675,16 @@ impl App {
         self.detail_scroll = 0;
     }
 
-    /// Fold the detail pane away (letting the list span full width) or bring it
-    /// back. Focus returns to the list whenever the pane is hidden.
-    fn toggle_detail(&mut self) {
-        self.show_detail = !self.show_detail;
-        if !self.show_detail {
-            self.focus = Focus::List;
-        }
-        self.status = if self.show_detail {
-            "detail shown".into()
-        } else {
-            "detail hidden".into()
+    /// Switch between the side-by-side split and single view. Focus stays where
+    /// it is: under single view it's what decides which pane you're looking at.
+    fn toggle_view(&mut self) {
+        self.view = match self.view {
+            ViewMode::Split => ViewMode::Single,
+            ViewMode::Single => ViewMode::Split,
+        };
+        self.status = match self.view {
+            ViewMode::Split => "split view".into(),
+            ViewMode::Single => "single view".into(),
         };
     }
 
@@ -940,18 +952,28 @@ impl App {
             .constraints([Constraint::Min(1), Constraint::Length(1)])
             .split(f.area());
 
-        if self.show_detail {
-            let panes = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
-                .split(chunks[0]);
+        // Whichever pane isn't drawn has its rect zeroed, so mouse hit-testing
+        // can't land on a pane that isn't on screen.
+        match (&self.view, &self.focus) {
+            (ViewMode::Split, _) => {
+                let panes = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+                    .split(chunks[0]);
 
-            self.render_list(f, panes[0]);
-            self.render_detail(f, panes[1]);
-        } else {
-            // Folded: the list gets the whole row so long titles are readable.
-            self.render_list(f, chunks[0]);
-            self.detail_area = Rect::default();
+                self.render_list(f, panes[0]);
+                self.render_detail(f, panes[1]);
+            }
+            // Single view: the focused pane owns the screen. Long titles get the
+            // full width in the list, and the whole item does in the detail.
+            (ViewMode::Single, Focus::List) => {
+                self.render_list(f, chunks[0]);
+                self.detail_area = Rect::default();
+            }
+            (ViewMode::Single, Focus::Detail) => {
+                self.render_detail(f, chunks[0]);
+                self.list_area = Rect::default();
+            }
         }
         self.render_status(f, chunks[1]);
     }
@@ -1272,6 +1294,7 @@ fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod list_tests {
     use super::*;
+    use ratatui::backend::TestBackend;
     use std::env;
     use std::fs;
 
@@ -1479,9 +1502,10 @@ mod list_tests {
     }
 
     #[test]
-    fn a_folded_detail_pane_swallows_nothing() {
-        let mut app = laid_out("folded", 10);
-        // Folded: the list spans the full width and the detail rect is cleared.
+    fn a_single_view_list_owns_the_whole_row() {
+        let mut app = laid_out("single", 10);
+        // Single view over the list: it spans the full width and the detail
+        // rect is cleared, so a click on the right half still hits a row.
         app.list_area = Rect::new(0, 0, 80, 10);
         app.detail_area = Rect::default();
         click(&mut app, 60, 3);
@@ -1497,6 +1521,121 @@ mod list_tests {
         click(&mut app, 5, 4);
         wheel(&mut app, MouseEventKind::ScrollDown, 5, 4);
         assert_eq!(app.selected, 0, "a click must not disturb an open prompt");
+        done(&app);
+    }
+
+    /// Draw a frame into an 80x24 test terminal, leaving the pane rects on the
+    /// app exactly as a real render would.
+    fn draw(app: &mut App) {
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+    }
+
+    #[test]
+    fn split_view_draws_both_panes() {
+        let mut app = app_with("split-draw", 10, 0);
+        draw(&mut app);
+        assert_eq!(app.list_area.width, 36, "45% of 80 columns");
+        assert_eq!(app.detail_area.width, 44);
+        done(&app);
+    }
+
+    #[test]
+    fn single_view_gives_the_screen_to_the_focused_pane() {
+        let mut app = app_with("single-draw", 10, 0);
+        app.view = ViewMode::Single;
+
+        draw(&mut app);
+        assert_eq!(app.list_area.width, 80, "the list takes the full width");
+        assert_eq!(app.detail_area, Rect::default(), "no detail pane on screen");
+
+        app.focus = Focus::Detail;
+        draw(&mut app);
+        assert_eq!(app.detail_area.width, 80, "the detail takes over the screen");
+        assert_eq!(app.list_area, Rect::default(), "no list on screen");
+        done(&app);
+    }
+
+    #[test]
+    fn entering_an_item_swaps_the_pane_and_leaving_swaps_back() {
+        let mut app = app_with("swap", 10, 0);
+        app.view = ViewMode::Single;
+        draw(&mut app);
+
+        app.on_key_normal(KeyCode::Tab);
+        draw(&mut app);
+        assert_eq!(app.detail_area.width, 80);
+        assert_eq!(app.list_area, Rect::default());
+        assert!(app.view == ViewMode::Single, "entering must not restore split");
+
+        app.on_key_detail(KeyCode::Esc);
+        draw(&mut app);
+        assert_eq!(app.list_area.width, 80);
+        assert_eq!(app.detail_area, Rect::default());
+        assert!(app.view == ViewMode::Single, "leaving must not restore split");
+        done(&app);
+    }
+
+    #[test]
+    fn every_back_key_leaves_the_detail_pane() {
+        let mut app = app_with("back", 10, 0);
+        for code in [
+            KeyCode::Tab,
+            KeyCode::Esc,
+            KeyCode::Backspace,
+            KeyCode::Left,
+            KeyCode::Char('h'),
+        ] {
+            app.focus = Focus::Detail;
+            app.on_key_detail(code);
+            assert!(app.focus == Focus::List, "{code:?} should go back to the list");
+        }
+        done(&app);
+    }
+
+    #[test]
+    fn enter_opens_the_selected_item() {
+        let mut app = app_with("enter", 10, 0);
+        app.on_key_normal(KeyCode::Enter);
+        assert!(app.focus == Focus::Detail);
+        done(&app);
+    }
+
+    #[test]
+    fn space_toggles_the_mode_without_moving_focus() {
+        let mut app = app_with("toggle", 10, 0);
+        app.focus = Focus::Detail;
+
+        app.on_key_detail(KeyCode::Char(' '));
+        assert!(app.view == ViewMode::Single);
+        assert!(app.focus == Focus::Detail, "toggling must not steal focus");
+
+        app.on_key_detail(KeyCode::Char(' '));
+        assert!(app.view == ViewMode::Split);
+        assert!(app.focus == Focus::Detail);
+        done(&app);
+    }
+
+    #[test]
+    fn an_empty_list_takes_focus_back() {
+        let mut app = app_with("empty-focus", 0, 0);
+        app.view = ViewMode::Single;
+        app.focus = Focus::Detail;
+        // Any reload re-checks this: with nothing to show, the detail pane must
+        // not be left owning the screen.
+        app.refresh();
+        assert!(app.focus == Focus::List);
+        draw(&mut app);
+        assert_eq!(app.list_area.width, 80);
+        done(&app);
+    }
+
+    #[test]
+    fn an_empty_list_cannot_be_entered() {
+        let mut app = app_with("empty-enter", 0, 0);
+        app.on_key_normal(KeyCode::Tab);
+        app.on_key_normal(KeyCode::Enter);
+        assert!(app.focus == Focus::List);
         done(&app);
     }
 }

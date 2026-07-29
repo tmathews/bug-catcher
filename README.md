@@ -124,6 +124,20 @@ j/k move · n new · c close · r reopen · d delete · a all/open · q quit
 Vim-style: `/` starts an incremental filter, and while a filter is active `Esc`
 clears it before `Esc`/`q` will quit.
 
+### Editing keys in the text prompts
+
+The title (`n`, `e`) and filter (`/`) prompts are full line editors, so text can
+be revised anywhere — not just at the end:
+
+| Key | Action |
+|-----|--------|
+| ← / → | move the cursor a character |
+| `Ctrl`+← / → | move the cursor a word |
+| `Home` / `End` or `Ctrl+A` / `Ctrl+E` | jump to the start / end of the line |
+| `Backspace` / `Delete` | delete before / under the cursor |
+| `Ctrl+W` | delete the word before the cursor |
+| `Ctrl+U` / `Ctrl+K` | delete to the start / end of the line |
+
 ## Authorship
 
 Items and notes record who created them. The author is resolved on write, in

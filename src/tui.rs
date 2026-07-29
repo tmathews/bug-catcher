@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use ratatui::backend::Backend;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -50,13 +50,174 @@ enum Focus {
 enum Mode {
     Normal,
     /// Typing a title for a brand-new item.
-    NewTitle(String),
+    NewTitle(TextInput),
     /// Editing the selected item's title inline.
-    EditTitle(String),
+    EditTitle(TextInput),
     /// Typing an incremental filter query (live-applied as you type).
-    Search(String),
+    Search(TextInput),
     /// Awaiting y/n to delete the item with this id.
     ConfirmDelete(u64),
+}
+
+/// A single-line editable buffer with a movable insertion point, shared by the
+/// title and search prompts so text can be revised anywhere, not just appended
+/// to and backspaced from the end.
+#[derive(Default)]
+struct TextInput {
+    text: String,
+    /// Insertion point as a byte offset into `text`; always on a char boundary,
+    /// and `text.len()` when parked past the last character.
+    cursor: usize,
+}
+
+impl TextInput {
+    /// A buffer seeded with `text`, cursor at the end — where you'd want it when
+    /// opening an existing title for editing.
+    fn new(text: String) -> TextInput {
+        let cursor = text.len();
+        TextInput { text, cursor }
+    }
+
+    /// The char boundary before `i`, or None at the start of the buffer.
+    fn prev_boundary(&self, i: usize) -> Option<usize> {
+        self.text[..i].char_indices().next_back().map(|(at, _)| at)
+    }
+
+    /// The char boundary after `i`, or None at the end of the buffer.
+    fn next_boundary(&self, i: usize) -> Option<usize> {
+        self.text[i..].chars().next().map(|c| i + c.len_utf8())
+    }
+
+    fn insert(&mut self, c: char) {
+        self.text.insert(self.cursor, c);
+        self.cursor += c.len_utf8();
+    }
+
+    /// Delete the character before the cursor.
+    fn backspace(&mut self) {
+        if let Some(prev) = self.prev_boundary(self.cursor) {
+            self.text.remove(prev);
+            self.cursor = prev;
+        }
+    }
+
+    /// Delete the character under the cursor, leaving the cursor put.
+    fn delete(&mut self) {
+        if self.cursor < self.text.len() {
+            self.text.remove(self.cursor);
+        }
+    }
+
+    fn left(&mut self) {
+        if let Some(prev) = self.prev_boundary(self.cursor) {
+            self.cursor = prev;
+        }
+    }
+
+    fn right(&mut self) {
+        if let Some(next) = self.next_boundary(self.cursor) {
+            self.cursor = next;
+        }
+    }
+
+    fn home(&mut self) {
+        self.cursor = 0;
+    }
+
+    fn end(&mut self) {
+        self.cursor = self.text.len();
+    }
+
+    /// Start of the word before the cursor: skip any whitespace, then the run of
+    /// non-whitespace before it (readline's `Ctrl+W`/`Ctrl+Left` boundary).
+    fn word_start(&self) -> usize {
+        let mut at = self.cursor;
+        while let Some(prev) = self.prev_boundary(at) {
+            if !self.char_at(prev).is_whitespace() {
+                break;
+            }
+            at = prev;
+        }
+        while let Some(prev) = self.prev_boundary(at) {
+            if self.char_at(prev).is_whitespace() {
+                break;
+            }
+            at = prev;
+        }
+        at
+    }
+
+    /// End of the word after the cursor — the mirror of `word_start`.
+    fn word_end(&self) -> usize {
+        let mut at = self.cursor;
+        while at < self.text.len() && self.char_at(at).is_whitespace() {
+            at += self.char_at(at).len_utf8();
+        }
+        while at < self.text.len() && !self.char_at(at).is_whitespace() {
+            at += self.char_at(at).len_utf8();
+        }
+        at
+    }
+
+    fn prev_word(&mut self) {
+        self.cursor = self.word_start();
+    }
+
+    fn next_word(&mut self) {
+        self.cursor = self.word_end();
+    }
+
+    fn delete_word_before(&mut self) {
+        let start = self.word_start();
+        self.text.replace_range(start..self.cursor, "");
+        self.cursor = start;
+    }
+
+    fn delete_to_start(&mut self) {
+        self.text.replace_range(..self.cursor, "");
+        self.cursor = 0;
+    }
+
+    fn delete_to_end(&mut self) {
+        self.text.truncate(self.cursor);
+    }
+
+    /// The character starting at byte offset `at`, which callers only ask for on
+    /// a known boundary inside the buffer.
+    fn char_at(&self, at: usize) -> char {
+        self.text[at..].chars().next().expect("cursor on a boundary")
+    }
+}
+
+/// Apply the line-editing keys every text prompt shares. Returns whether the key
+/// was consumed, leaving mode-specific keys (Enter, Esc) to the caller.
+fn apply_edit(input: &mut TextInput, key: KeyEvent) -> bool {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Left if ctrl || alt => input.prev_word(),
+        KeyCode::Right if ctrl || alt => input.next_word(),
+        KeyCode::Left => input.left(),
+        KeyCode::Right => input.right(),
+        KeyCode::Home => input.home(),
+        KeyCode::End => input.end(),
+        KeyCode::Backspace if ctrl || alt => input.delete_word_before(),
+        KeyCode::Backspace => input.backspace(),
+        KeyCode::Delete => input.delete(),
+        // Readline muscle memory, for terminals that swallow the arrow variants.
+        KeyCode::Char('a') if ctrl => input.home(),
+        KeyCode::Char('e') if ctrl => input.end(),
+        KeyCode::Char('b') if ctrl => input.left(),
+        KeyCode::Char('f') if ctrl => input.right(),
+        KeyCode::Char('w') if ctrl => input.delete_word_before(),
+        KeyCode::Char('u') if ctrl => input.delete_to_start(),
+        KeyCode::Char('k') if ctrl => input.delete_to_end(),
+        // Any other Ctrl/Alt chord is not ours — don't type it into the buffer.
+        KeyCode::Char(_) if ctrl || alt => return false,
+        KeyCode::Char(c) => input.insert(c),
+        _ => return false,
+    }
+    true
 }
 
 /// A deferred action that needs the terminal (to suspend it around `$EDITOR`).
@@ -158,7 +319,7 @@ impl App {
     /// otherwise the committed filter.
     fn active_query(&self) -> &str {
         match &self.mode {
-            Mode::Search(buf) => buf,
+            Mode::Search(buf) => &buf.text,
             _ => &self.filter,
         }
     }
@@ -242,7 +403,7 @@ impl App {
             if had_input {
                 if let Event::Key(key) = event::read().map_err(|e| e.to_string())? {
                     if key.kind == KeyEventKind::Press {
-                        self.on_key(key.code);
+                        self.on_key(key);
                     }
                 }
                 // Actions that must suspend the terminal run here, outside draw.
@@ -270,16 +431,17 @@ impl App {
         Ok(())
     }
 
-    fn on_key(&mut self, code: KeyCode) {
+    fn on_key(&mut self, key: KeyEvent) {
+        // Only the text prompts care about modifiers; the rest read the code.
         match &self.mode {
             Mode::Normal => match self.focus {
-                Focus::List => self.on_key_normal(code),
-                Focus::Detail => self.on_key_detail(code),
+                Focus::List => self.on_key_normal(key.code),
+                Focus::Detail => self.on_key_detail(key.code),
             },
-            Mode::NewTitle(_) => self.on_key_new_title(code),
-            Mode::EditTitle(_) => self.on_key_edit_title(code),
-            Mode::Search(_) => self.on_key_search(code),
-            Mode::ConfirmDelete(_) => self.on_key_confirm(code),
+            Mode::NewTitle(_) => self.on_key_new_title(key),
+            Mode::EditTitle(_) => self.on_key_edit_title(key),
+            Mode::Search(_) => self.on_key_search(key),
+            Mode::ConfirmDelete(_) => self.on_key_confirm(key.code),
         }
     }
 
@@ -323,7 +485,7 @@ impl App {
                 self.status = if self.show_all { "showing all" } else { "showing open" }.into();
             }
             KeyCode::Char('/') => {
-                self.mode = Mode::Search(String::new());
+                self.mode = Mode::Search(TextInput::default());
                 self.refresh();
             }
             KeyCode::Char('c') => self.close_selected(),
@@ -335,7 +497,7 @@ impl App {
             KeyCode::Char('t') => self.cycle_kind(),
             KeyCode::Char('e') => {
                 if let Some(item) = self.items.get(self.selected) {
-                    self.mode = Mode::EditTitle(item.title.clone());
+                    self.mode = Mode::EditTitle(TextInput::new(item.title.clone()));
                 }
             }
             KeyCode::Char('E') => {
@@ -353,7 +515,7 @@ impl App {
                     self.mode = Mode::ConfirmDelete(id);
                 }
             }
-            KeyCode::Char('n') => self.mode = Mode::NewTitle(String::new()),
+            KeyCode::Char('n') => self.mode = Mode::NewTitle(TextInput::default()),
             _ => {}
         }
     }
@@ -402,25 +564,15 @@ impl App {
         };
     }
 
-    fn on_key_new_title(&mut self, code: KeyCode) {
-        match code {
+    fn on_key_new_title(&mut self, key: KeyEvent) {
+        match key.code {
             KeyCode::Esc => {
                 self.mode = Mode::Normal;
                 self.status = "cancelled".into();
             }
-            KeyCode::Backspace => {
-                if let Mode::NewTitle(buf) = &mut self.mode {
-                    buf.pop();
-                }
-            }
-            KeyCode::Char(c) => {
-                if let Mode::NewTitle(buf) = &mut self.mode {
-                    buf.push(c);
-                }
-            }
             KeyCode::Enter => {
                 if let Mode::NewTitle(buf) = std::mem::replace(&mut self.mode, Mode::Normal) {
-                    let title = buf.trim().to_string();
+                    let title = buf.text.trim().to_string();
                     if title.is_empty() {
                         self.status = "empty title, nothing created".into();
                     } else {
@@ -428,29 +580,23 @@ impl App {
                     }
                 }
             }
-            _ => {}
+            _ => {
+                if let Mode::NewTitle(buf) = &mut self.mode {
+                    apply_edit(buf, key);
+                }
+            }
         }
     }
 
-    fn on_key_edit_title(&mut self, code: KeyCode) {
-        match code {
+    fn on_key_edit_title(&mut self, key: KeyEvent) {
+        match key.code {
             KeyCode::Esc => {
                 self.mode = Mode::Normal;
                 self.status = "cancelled".into();
             }
-            KeyCode::Backspace => {
-                if let Mode::EditTitle(buf) = &mut self.mode {
-                    buf.pop();
-                }
-            }
-            KeyCode::Char(c) => {
-                if let Mode::EditTitle(buf) = &mut self.mode {
-                    buf.push(c);
-                }
-            }
             KeyCode::Enter => {
                 if let Mode::EditTitle(buf) = std::mem::replace(&mut self.mode, Mode::Normal) {
-                    let title = buf.trim().to_string();
+                    let title = buf.text.trim().to_string();
                     if title.is_empty() {
                         self.status = "empty title, unchanged".into();
                     } else {
@@ -461,12 +607,16 @@ impl App {
                     }
                 }
             }
-            _ => {}
+            _ => {
+                if let Mode::EditTitle(buf) = &mut self.mode {
+                    apply_edit(buf, key);
+                }
+            }
         }
     }
 
-    fn on_key_search(&mut self, code: KeyCode) {
-        match code {
+    fn on_key_search(&mut self, key: KeyEvent) {
+        match key.code {
             KeyCode::Esc => {
                 // Abandon this search; the committed filter (if any) is restored.
                 self.mode = Mode::Normal;
@@ -475,7 +625,7 @@ impl App {
             }
             KeyCode::Enter => {
                 if let Mode::Search(buf) = std::mem::replace(&mut self.mode, Mode::Normal) {
-                    self.filter = buf.trim().to_string();
+                    self.filter = buf.text.trim().to_string();
                 }
                 self.refresh();
                 self.status = if self.filter.is_empty() {
@@ -484,19 +634,19 @@ impl App {
                     format!("filter: /{}", self.filter)
                 };
             }
-            KeyCode::Backspace => {
+            _ => {
+                // Only re-filter when the query itself changed — moving the
+                // cursor leaves the list alone.
+                let mut changed = false;
                 if let Mode::Search(buf) = &mut self.mode {
-                    buf.pop();
+                    let before = buf.text.clone();
+                    apply_edit(buf, key);
+                    changed = buf.text != before;
                 }
-                self.refresh();
-            }
-            KeyCode::Char(c) => {
-                if let Mode::Search(buf) = &mut self.mode {
-                    buf.push(c);
+                if changed {
+                    self.refresh();
                 }
-                self.refresh();
             }
-            _ => {}
         }
     }
 
@@ -796,30 +946,18 @@ impl App {
     }
 
     fn render_status(&self, f: &mut Frame, area: Rect) {
-        let cursor = Span::styled("\u{2588}", Style::default().fg(Color::Yellow));
         let line = match &self.mode {
             // The detail pane has its own navigation keys, so advertise those
             // while it holds focus instead of the list's hotkeys.
             Mode::Normal if self.focus == Focus::Detail => Line::from(DETAIL_HELP),
             Mode::Normal => Line::from(self.status.clone()),
-            Mode::NewTitle(buf) => Line::from(vec![
-                Span::styled("new title: ", Style::default().fg(Color::Yellow)),
-                Span::raw(buf.clone()),
-                cursor,
-                Span::raw("   (Enter to save, Esc to cancel)"),
-            ]),
-            Mode::EditTitle(buf) => Line::from(vec![
-                Span::styled("edit title: ", Style::default().fg(Color::Yellow)),
-                Span::raw(buf.clone()),
-                cursor,
-                Span::raw("   (Enter to save, Esc to cancel)"),
-            ]),
-            Mode::Search(buf) => Line::from(vec![
-                Span::styled("/", Style::default().fg(Color::Yellow)),
-                Span::raw(buf.clone()),
-                cursor,
-                Span::raw("   (Enter to apply, Esc to cancel)"),
-            ]),
+            Mode::NewTitle(buf) => {
+                prompt_line("new title: ", buf, "   (Enter to save, Esc to cancel)")
+            }
+            Mode::EditTitle(buf) => {
+                prompt_line("edit title: ", buf, "   (Enter to save, Esc to cancel)")
+            }
+            Mode::Search(buf) => prompt_line("/", buf, "   (Enter to apply, Esc to cancel)"),
             Mode::ConfirmDelete(id) => Line::from(Span::styled(
                 format!("delete #{id}? (y/n)"),
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
@@ -952,6 +1090,29 @@ fn note_header(note: &Note) -> String {
     }
 }
 
+/// Render a text prompt as `label` + the buffer + `hint`, with a block cursor
+/// drawn at the insertion point: highlighting the character it sits on, or a
+/// solid block when parked past the end of the text.
+fn prompt_line(label: &str, input: &TextInput, hint: &str) -> Line<'static> {
+    let accent = Style::default().fg(Color::Yellow);
+    let under_cursor = Style::default().bg(Color::Yellow).fg(Color::Black);
+
+    let mut spans = vec![Span::styled(label.to_string(), accent)];
+    spans.push(Span::raw(input.text[..input.cursor].to_string()));
+    match input.next_boundary(input.cursor) {
+        Some(next) => {
+            spans.push(Span::styled(
+                input.text[input.cursor..next].to_string(),
+                under_cursor,
+            ));
+            spans.push(Span::raw(input.text[next..].to_string()));
+        }
+        None => spans.push(Span::styled("\u{2588}", accent)),
+    }
+    spans.push(Span::raw(hint.to_string()));
+    Line::from(spans)
+}
+
 /// Build a list row with `left` (mark/id/kind/title) on the left and the dimmed
 /// `author` right-aligned to `width`. The title is truncated before the author
 /// so the author is never clipped off the right edge.
@@ -987,6 +1148,116 @@ fn truncate(s: &str, max: usize) -> String {
     let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
     out.push('\u{2026}');
     out
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::{apply_edit, TextInput};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    /// Drive the buffer with a key, as the event loop would.
+    fn press(input: &mut TextInput, code: KeyCode, mods: KeyModifiers) -> bool {
+        apply_edit(input, KeyEvent::new(code, mods))
+    }
+
+    fn plain(input: &mut TextInput, code: KeyCode) -> bool {
+        press(input, code, KeyModifiers::NONE)
+    }
+
+    fn ctrl(input: &mut TextInput, code: KeyCode) -> bool {
+        press(input, code, KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn types_at_the_cursor() {
+        let mut input = TextInput::new("hello world".into());
+        plain(&mut input, KeyCode::Home);
+        for c in "say: ".chars() {
+            plain(&mut input, KeyCode::Char(c));
+        }
+        assert_eq!(input.text, "say: hello world");
+        assert_eq!(input.cursor, 5);
+    }
+
+    #[test]
+    fn backspace_and_delete_straddle_the_cursor() {
+        let mut input = TextInput::new("abcd".into());
+        plain(&mut input, KeyCode::Left);
+        plain(&mut input, KeyCode::Left); // between "ab" and "cd"
+        plain(&mut input, KeyCode::Backspace);
+        assert_eq!(input.text, "acd");
+        plain(&mut input, KeyCode::Delete);
+        assert_eq!(input.text, "ad");
+        assert_eq!(input.cursor, 1);
+    }
+
+    #[test]
+    fn motion_stops_at_the_edges() {
+        let mut input = TextInput::new("ab".into());
+        plain(&mut input, KeyCode::End);
+        plain(&mut input, KeyCode::Right);
+        assert_eq!(input.cursor, 2);
+        plain(&mut input, KeyCode::Home);
+        plain(&mut input, KeyCode::Left);
+        assert_eq!(input.cursor, 0);
+        // Deleting past either edge is a no-op, not a panic.
+        plain(&mut input, KeyCode::Backspace);
+        plain(&mut input, KeyCode::End);
+        plain(&mut input, KeyCode::Delete);
+        assert_eq!(input.text, "ab");
+    }
+
+    #[test]
+    fn word_motion_and_deletion() {
+        let mut input = TextInput::new("one two three".into());
+        ctrl(&mut input, KeyCode::Left);
+        assert_eq!(input.cursor, 8); // start of "three"
+        ctrl(&mut input, KeyCode::Left);
+        assert_eq!(input.cursor, 4); // start of "two"
+        ctrl(&mut input, KeyCode::Right);
+        assert_eq!(input.cursor, 7); // end of "two"
+        ctrl(&mut input, KeyCode::Char('w'));
+        assert_eq!(input.text, "one  three");
+        assert_eq!(input.cursor, 4);
+    }
+
+    #[test]
+    fn kills_to_either_end() {
+        let mut input = TextInput::new("keep this drop this".into());
+        input.cursor = 10;
+        ctrl(&mut input, KeyCode::Char('k'));
+        assert_eq!(input.text, "keep this ");
+        ctrl(&mut input, KeyCode::Char('u'));
+        assert_eq!(input.text, "");
+        assert_eq!(input.cursor, 0);
+    }
+
+    #[test]
+    fn multibyte_chars_move_whole() {
+        let mut input = TextInput::new("héllo → ok".into());
+        plain(&mut input, KeyCode::Home);
+        plain(&mut input, KeyCode::Right);
+        plain(&mut input, KeyCode::Right);
+        assert_eq!(input.cursor, 3); // past 'h' and the two-byte 'é'
+        plain(&mut input, KeyCode::Backspace);
+        assert_eq!(input.text, "hllo → ok");
+        plain(&mut input, KeyCode::End);
+        ctrl(&mut input, KeyCode::Char('w'));
+        ctrl(&mut input, KeyCode::Char('w'));
+        assert_eq!(input.text, "hllo ");
+    }
+
+    #[test]
+    fn unhandled_chords_are_not_typed() {
+        let mut input = TextInput::new(String::new());
+        assert!(!ctrl(&mut input, KeyCode::Char('c')));
+        assert!(!plain(&mut input, KeyCode::Enter));
+        assert!(!plain(&mut input, KeyCode::Esc));
+        assert_eq!(input.text, "");
+        // Shifted characters still type — SHIFT is not a chord.
+        assert!(press(&mut input, KeyCode::Char('A'), KeyModifiers::SHIFT));
+        assert_eq!(input.text, "A");
+    }
 }
 
 #[cfg(test)]

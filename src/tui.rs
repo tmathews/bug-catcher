@@ -21,7 +21,7 @@ use crate::model::{Item, Kind, Note, Resolution, State};
 use crate::store::{DirFingerprint, Store};
 
 const HELP: &str =
-    "j/k move · Tab detail · Space fold · / find · n new · e title · E desc · m note · t kind · c close · r reopen · R reload · d del · a all · q quit";
+    "j/k move · f/b page · g/G top/bottom · Tab detail · Space fold · / find · n new · e title · E desc · m note · t kind · c close · r reopen · R reload · d del · a all · q quit";
 
 /// Hints shown while the detail pane holds focus.
 const DETAIL_HELP: &str =
@@ -245,6 +245,9 @@ struct App {
     /// Visible height of the detail pane's inner area, set during render and
     /// used to page by a screenful.
     detail_viewport: u16,
+    /// Visible height of the list's inner area, set during render and used to
+    /// page the selection by a screenful.
+    list_viewport: u16,
     status: String,
     pending: Option<Effect>,
     /// Fingerprint of the items directory as of our last load, so the event
@@ -306,6 +309,7 @@ impl App {
             show_detail: true,
             detail_scroll: 0,
             detail_viewport: 0,
+            list_viewport: 0,
             status: HELP.into(),
             pending: None,
             last_fingerprint: DirFingerprint::default(),
@@ -458,18 +462,14 @@ impl App {
                     self.status = "filter cleared".into();
                 }
             }
-            KeyCode::Char('j') | KeyCode::Down => {
-                if self.selected + 1 < self.items.len() {
-                    self.selected += 1;
-                    self.detail_scroll = 0;
-                }
-            }
-            KeyCode::Char('k') | KeyCode::Up => {
-                if self.selected > 0 {
-                    self.selected -= 1;
-                    self.detail_scroll = 0;
-                }
-            }
+            KeyCode::Char('j') | KeyCode::Down => self.move_selection(1),
+            KeyCode::Char('k') | KeyCode::Up => self.move_selection(-1),
+            // Page/top/bottom mirror the detail pane's keys, so the same
+            // muscle memory drives both sides.
+            KeyCode::Char('f') | KeyCode::PageDown => self.move_selection(self.list_page()),
+            KeyCode::Char('b') | KeyCode::PageUp => self.move_selection(-self.list_page()),
+            KeyCode::Char('g') | KeyCode::Home => self.select(0),
+            KeyCode::Char('G') | KeyCode::End => self.select(usize::MAX),
             KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
                 // Enter the detail pane, revealing it first if it was folded away.
                 // Only worth it when there's an item to show.
@@ -548,6 +548,31 @@ impl App {
             KeyCode::Char(' ') => self.toggle_detail(),
             _ => {}
         }
+    }
+
+    /// How far `f`/`b` jump in the list: a screenful less one row of overlap,
+    /// the same rule the detail pane pages by.
+    fn list_page(&self) -> i64 {
+        self.list_viewport.saturating_sub(1).max(1) as i64
+    }
+
+    /// Move the selection `delta` rows, stopping at either end of the list.
+    fn move_selection(&mut self, delta: i64) {
+        if self.items.is_empty() {
+            return;
+        }
+        let last = (self.items.len() - 1) as i64;
+        self.select((self.selected as i64 + delta).clamp(0, last) as usize);
+    }
+
+    /// Select `index`, clamped to the list (so `usize::MAX` parks on the last
+    /// item), and show the newly selected item's detail from its top.
+    fn select(&mut self, index: usize) {
+        let Some(last) = self.items.len().checked_sub(1) else {
+            return;
+        };
+        self.selected = index.min(last);
+        self.detail_scroll = 0;
     }
 
     /// Fold the detail pane away (letting the list span full width) or bring it
@@ -843,10 +868,13 @@ impl App {
         self.render_status(f, chunks[1]);
     }
 
-    fn render_list(&self, f: &mut Frame, area: Rect) {
+    fn render_list(&mut self, f: &mut Frame, area: Rect) {
         // Usable text width per row = pane width, minus the two block borders
         // and the two-column highlight symbol reserved on every row.
         let text_width = (area.width as usize).saturating_sub(4);
+        // Rows visible between the block's top and bottom borders — what `f`/`b`
+        // page by.
+        self.list_viewport = area.height.saturating_sub(2);
         let rows: Vec<ListItem> = self
             .items
             .iter()
@@ -1148,6 +1176,121 @@ fn truncate(s: &str, max: usize) -> String {
     let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
     out.push('\u{2026}');
     out
+}
+
+#[cfg(test)]
+mod list_nav_tests {
+    use super::*;
+    use std::env;
+    use std::fs;
+
+    fn item(id: u64) -> Item {
+        let now = Utc::now();
+        Item {
+            id,
+            kind: Kind::Bug,
+            title: format!("item {id}"),
+            description: String::new(),
+            author: String::new(),
+            severity: None,
+            state: State::Open,
+            resolution: None,
+            created_at: now,
+            updated_at: now,
+            notes: Vec::new(),
+        }
+    }
+
+    /// An app over a throwaway tracker, holding `rows` items and rendering into
+    /// a list `viewport` rows tall.
+    fn app_with(tag: &str, rows: u64, viewport: u16) -> App {
+        let dir = env::temp_dir().join(format!("bugcat-nav-{tag}-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        let store = Store::init(&dir).unwrap();
+        let mut app = App::new(store, dir);
+        app.items = (1..=rows).map(item).collect();
+        app.list_viewport = viewport;
+        app
+    }
+
+    fn done(app: &App) {
+        fs::remove_dir_all(&app.cwd).ok();
+    }
+
+    #[test]
+    fn pages_by_a_screenful_and_stops_at_the_ends() {
+        // Viewport 5 pages by 4, keeping a row of overlap.
+        let mut app = app_with("page", 10, 5);
+        app.on_key_normal(KeyCode::Char('f'));
+        assert_eq!(app.selected, 4);
+        app.on_key_normal(KeyCode::PageDown);
+        assert_eq!(app.selected, 8);
+        app.on_key_normal(KeyCode::Char('f'));
+        assert_eq!(app.selected, 9, "paging past the end parks on the last item");
+        app.on_key_normal(KeyCode::Char('b'));
+        assert_eq!(app.selected, 5);
+        app.on_key_normal(KeyCode::PageUp);
+        assert_eq!(app.selected, 1);
+        app.on_key_normal(KeyCode::Char('b'));
+        assert_eq!(app.selected, 0, "paging past the start parks on the first item");
+        done(&app);
+    }
+
+    #[test]
+    fn jumps_to_top_and_bottom() {
+        let mut app = app_with("ends", 10, 5);
+        app.on_key_normal(KeyCode::Char('G'));
+        assert_eq!(app.selected, 9);
+        app.on_key_normal(KeyCode::Char('g'));
+        assert_eq!(app.selected, 0);
+        app.on_key_normal(KeyCode::End);
+        assert_eq!(app.selected, 9);
+        app.on_key_normal(KeyCode::Home);
+        assert_eq!(app.selected, 0);
+        done(&app);
+    }
+
+    #[test]
+    fn moving_resets_the_detail_scroll() {
+        let mut app = app_with("scroll", 10, 5);
+        for code in [
+            KeyCode::Char('j'),
+            KeyCode::Char('k'),
+            KeyCode::Char('f'),
+            KeyCode::Char('b'),
+            KeyCode::Char('G'),
+            KeyCode::Char('g'),
+        ] {
+            app.detail_scroll = 7;
+            app.on_key_normal(code);
+            assert_eq!(app.detail_scroll, 0, "{code:?} should reset the detail scroll");
+        }
+        done(&app);
+    }
+
+    #[test]
+    fn navigating_an_empty_list_is_a_no_op() {
+        let mut app = app_with("empty", 0, 5);
+        for code in [
+            KeyCode::Char('j'),
+            KeyCode::Char('f'),
+            KeyCode::Char('G'),
+            KeyCode::Char('g'),
+        ] {
+            app.on_key_normal(code);
+            assert_eq!(app.selected, 0);
+        }
+        done(&app);
+    }
+
+    #[test]
+    fn a_viewport_too_small_to_page_still_advances() {
+        // Before the first render the viewport is 0; `f` must still move.
+        let mut app = app_with("tiny", 10, 0);
+        app.on_key_normal(KeyCode::Char('f'));
+        assert_eq!(app.selected, 1);
+        done(&app);
+    }
 }
 
 #[cfg(test)]

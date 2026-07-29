@@ -109,6 +109,8 @@ j/k move · n new · c close · r reopen · d delete · a all/open · q quit
 | Key | Action |
 |-----|--------|
 | `j` / `k` or ↓ / ↑ | move the selection |
+| `f` / `b` or `PageDown` / `PageUp` | move the selection a screenful |
+| `g` / `G` or `Home` / `End` | jump to the first / last item |
 | `/` | filter/search: type to narrow the list live (matches id, kind, title, author, description); Enter applies, Esc cancels |
 | `n` | new item (type a title, Enter to save, Esc to cancel) |
 | `e` | edit the selected item's title inline |

@@ -5,7 +5,7 @@ mod store;
 mod tui;
 
 use std::env;
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::ExitCode;
 
 use chrono::Utc;
@@ -216,18 +216,18 @@ fn truncate(s: &str, max: usize) -> String {
 }
 
 /// Open an existing tracker or fail with a friendly hint.
-fn open_store(cwd: &PathBuf) -> Result<Store, String> {
+fn open_store(cwd: &Path) -> Result<Store, String> {
     Store::discover(cwd)
         .ok_or_else(|| "no tracker found. Run `bugs init` first.".to_string())
 }
 
-fn cmd_init(cwd: &PathBuf) -> Result<(), String> {
+fn cmd_init(cwd: &Path) -> Result<(), String> {
     Store::init(cwd).map_err(|e| e.to_string())?;
     println!("Initialized empty tracker in {}", cwd.join(store::DATA_DIR).display());
     Ok(())
 }
 
-fn cmd_new(cwd: &PathBuf, args: NewArgs) -> Result<(), String> {
+fn cmd_new(cwd: &Path, args: NewArgs) -> Result<(), String> {
     let store = open_store(cwd)?;
     let id = store.next_id().map_err(|e| e.to_string())?;
 
@@ -260,7 +260,7 @@ fn cmd_new(cwd: &PathBuf, args: NewArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_list(cwd: &PathBuf, args: ListArgs) -> Result<(), String> {
+fn cmd_list(cwd: &Path, args: ListArgs) -> Result<(), String> {
     let store = open_store(cwd)?;
     let items = store.load_all().map_err(|e| e.to_string())?;
 
@@ -284,12 +284,12 @@ fn cmd_list(cwd: &PathBuf, args: ListArgs) -> Result<(), String> {
                 None => args.all || i.state == State::Open,
             }
         })
-        .filter(|i| args.kind.map_or(true, |k| i.kind == k))
-        .filter(|i| args.severity.map_or(true, |s| i.severity == Some(s)))
+        .filter(|i| args.kind.is_none_or(|k| i.kind == k))
+        .filter(|i| args.severity.is_none_or(|s| i.severity == Some(s)))
         .filter(|i| {
             author_query
                 .as_ref()
-                .map_or(true, |q| author::matches(&i.author, q))
+                .is_none_or(|q| author::matches(&i.author, q))
         })
         .collect();
 
@@ -326,7 +326,7 @@ fn cmd_list(cwd: &PathBuf, args: ListArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_show(cwd: &PathBuf, id: u64) -> Result<(), String> {
+fn cmd_show(cwd: &Path, id: u64) -> Result<(), String> {
     let store = open_store(cwd)?;
     let item = store
         .load(id)
@@ -364,7 +364,7 @@ fn cmd_show(cwd: &PathBuf, id: u64) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_edit(cwd: &PathBuf, args: EditArgs) -> Result<(), String> {
+fn cmd_edit(cwd: &Path, args: EditArgs) -> Result<(), String> {
     let store = open_store(cwd)?;
     let mut item = store
         .load(args.id)
@@ -417,7 +417,7 @@ fn cmd_edit(cwd: &PathBuf, args: EditArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_comment(cwd: &PathBuf, args: CommentArgs) -> Result<(), String> {
+fn cmd_comment(cwd: &Path, args: CommentArgs) -> Result<(), String> {
     let id = args.id;
     let store = open_store(cwd)?;
     let mut item = store
@@ -446,7 +446,7 @@ fn cmd_comment(cwd: &PathBuf, args: CommentArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_close(cwd: &PathBuf, args: CloseArgs) -> Result<(), String> {
+fn cmd_close(cwd: &Path, args: CloseArgs) -> Result<(), String> {
     let store = open_store(cwd)?;
     let mut item = store
         .load(args.id)
@@ -459,7 +459,7 @@ fn cmd_close(cwd: &PathBuf, args: CloseArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_reopen(cwd: &PathBuf, id: u64) -> Result<(), String> {
+fn cmd_reopen(cwd: &Path, id: u64) -> Result<(), String> {
     let store = open_store(cwd)?;
     let mut item = store
         .load(id)
@@ -472,7 +472,7 @@ fn cmd_reopen(cwd: &PathBuf, id: u64) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_delete(cwd: &PathBuf, id: u64) -> Result<(), String> {
+fn cmd_delete(cwd: &Path, id: u64) -> Result<(), String> {
     let store = open_store(cwd)?;
     if store.delete(id).map_err(|e| e.to_string())? {
         println!("Deleted #{id}");
@@ -482,14 +482,14 @@ fn cmd_delete(cwd: &PathBuf, id: u64) -> Result<(), String> {
     }
 }
 
-fn cmd_whoami(cwd: &PathBuf) -> Result<(), String> {
+fn cmd_whoami(cwd: &Path) -> Result<(), String> {
     let resolved = author::resolve(cwd);
     println!("{}", resolved.field);
     println!("(source: {})", resolved.source);
     Ok(())
 }
 
-fn cmd_config(cwd: &PathBuf, args: ConfigArgs) -> Result<(), String> {
+fn cmd_config(cwd: &Path, args: ConfigArgs) -> Result<(), String> {
     // With a --name/--email flag, update the stored fallback identity.
     if args.name.is_some() || args.email.is_some() {
         let mut cfg = author::load_stored();

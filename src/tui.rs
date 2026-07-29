@@ -487,7 +487,7 @@ impl App {
             }
 
             // Timed out with no input and the status has expired: revert to hints.
-            if !had_input && expires_at.map_or(false, |exp| Instant::now() >= exp) {
+            if !had_input && expires_at.is_some_and(|exp| Instant::now() >= exp) {
                 self.status = HELP.into();
                 armed = None;
                 expires_at = None;

@@ -6,18 +6,13 @@ use chrono::{DateTime, Utc};
 
 /// What kind of item this is. The tracker is deliberately loose about this —
 /// it's just a label for filtering.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Kind {
+    #[default]
     Bug,
     Todo,
     Note,
-}
-
-impl Default for Kind {
-    fn default() -> Self {
-        Kind::Bug
-    }
 }
 
 impl fmt::Display for Kind {
@@ -44,17 +39,12 @@ impl FromStr for Kind {
 }
 
 /// Lifecycle state of an item.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum State {
+    #[default]
     Open,
     Closed,
-}
-
-impl Default for State {
-    fn default() -> Self {
-        State::Open
-    }
 }
 
 impl fmt::Display for State {

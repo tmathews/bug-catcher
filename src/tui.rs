@@ -390,8 +390,18 @@ impl App {
         // fires on changes that land *after* this load (including our own saves,
         // which must not read back as external edits). Captured before the read
         // so a change racing in mid-load is caught on the next tick, not missed.
-        self.last_fingerprint = self.store.fingerprint();
+        let fingerprint = self.store.fingerprint();
         let mut items = self.store.load_all().map_err(|e| e.to_string())?;
+        // Commit the snapshot only now that the read has actually succeeded.
+        // Committing it up front strands the TUI on any transient failure: the
+        // CLI writes items non-atomically, so a poll landing inside another
+        // process's write (or an agent's) reads a half-written file and the
+        // whole load fails — yet the new on-disk state would already be marked
+        // as seen, so the poll never looks at it again. The change is lost for
+        // good, and the error message reverts to the hints after two seconds,
+        // leaving no trace. Leaving the old fingerprint in place instead means
+        // the next tick simply tries again.
+        self.last_fingerprint = fingerprint;
         if !self.show_all {
             items.retain(|i| i.state == State::Open);
         }
@@ -1366,6 +1376,47 @@ mod list_tests {
 
     fn done(app: &App) {
         fs::remove_dir_all(&app.cwd).ok();
+    }
+
+    /// A failed reload must not bank the fingerprint it was reading. The CLI
+    /// writes items non-atomically, so a poll can land inside another process's
+    /// write and fail to parse a half-written file; if that failure counted as
+    /// having seen the new state, the poll would never revisit it and the
+    /// change would be lost for the rest of the session.
+    #[test]
+    fn a_failed_reload_is_retried_rather_than_banked() {
+        let dir = env::temp_dir().join(format!("bugcat-poison-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        let store = Store::init(&dir).unwrap();
+        let items_dir = dir.join(crate::store::DATA_DIR).join("items");
+        fs::write(items_dir.join("1.toml"), toml::to_string(&item(1)).unwrap()).unwrap();
+
+        let mut app = App::new(store, dir.clone());
+        assert_eq!(app.items.len(), 1);
+        let seen = app.last_fingerprint.clone();
+
+        // A half-written file: the directory has changed, but it won't parse.
+        fs::write(items_dir.join("2.toml"), "id = 2\nkind = \"bug\"\ntitl").unwrap();
+        app.refresh();
+        assert!(app.status.starts_with("error:"), "the failure must surface");
+        assert_eq!(
+            app.last_fingerprint, seen,
+            "a failed read must leave the fingerprint alone so the poll retries"
+        );
+
+        // The writer finishes; the very next poll has to pick the item up.
+        let mut second = item(2);
+        second.title = "finished writing".into();
+        fs::write(items_dir.join("2.toml"), toml::to_string(&second).unwrap()).unwrap();
+        assert_ne!(
+            app.store.fingerprint(),
+            app.last_fingerprint,
+            "the completed write must still look like a change"
+        );
+        app.reload_keeping_place();
+        assert_eq!(app.items.len(), 2, "the recovered item must appear");
+
+        done(&app);
     }
 
     #[test]

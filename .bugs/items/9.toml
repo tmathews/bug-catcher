@@ -1,0 +1,8 @@
+id = 9
+kind = "bug"
+title = "Ablility to archive items"
+description = "Sometimes we just want to archive and not delete items. This is handy if we want to clean the board of clutter. That is you want to see all completed and uncompleted but not archived (too old)."
+author = "Thomas Mathews <thomas.c.mathews@gmail.com>"
+state = "open"
+created_at = "2026-08-06T17:36:33.497925900Z"
+updated_at = "2026-08-06T17:37:27.111089400Z"

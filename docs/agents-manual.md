@@ -99,7 +99,30 @@ Resolutions (`close -r` / `edit -r`): `fixed`, `wont-fix`, `duplicate`,
 Prefer `close` over `delete` so history is preserved. `bugs delete <ID>` removes
 an item **permanently** — only for items created in error.
 
-## 5. Guardrails for agents
+## 5. Link an item to an external tracker
+
+If the work is also tracked in a tracker the team uses elsewhere (Shortcut,
+Redmine, ...), record a reference to it. References are written `backend#id`:
+
+```sh
+BUGS_AUTHOR="Claude (agent) <agent@bug-catcher>" bugs link <ID> sc#4821
+BUGS_AUTHOR="Claude (agent) <agent@bug-catcher>" \
+  bugs new "Port the loader" -k todo --link sc#4821
+
+bugs unlink <ID> sc#4821          # drop one reference
+bugs unlink <ID> --all            # drop every reference on the item
+```
+
+A reference is a pointer and nothing more — no title, state, or thread from the
+remote issue is copied locally. **Do not** paste remote issue contents into an
+item's description or thread to compensate; the reference is the record, and
+duplicated remote data goes stale silently.
+
+Only link to an id the user gave you or that you read from the repository. Never
+guess an issue number: a plausible-looking wrong id is worse than no link,
+because it reads as verified.
+
+## 6. Guardrails for agents
 
 - **Always** set `BUGS_AUTHOR` on writing commands. Never hand-edit the
   `.bugs/*.toml` files directly.

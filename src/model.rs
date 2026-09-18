@@ -4,6 +4,8 @@ use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
 
+use crate::remote::RemoteRef;
+
 /// What kind of item this is. The tracker is deliberately loose about this —
 /// it's just a label for filtering.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,6 +199,13 @@ pub struct Item {
     pub resolution: Option<Resolution>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// Issues in external trackers this item points at. Pointers only — see
+    /// [`RemoteRef`] for why nothing from the remote side is stored here.
+    ///
+    /// Serialized as `[[remote]]`, and declared ahead of `notes` so both
+    /// arrays of tables land after the scalar fields, where TOML needs them.
+    #[serde(default, rename = "remote", skip_serializing_if = "Vec::is_empty")]
+    pub remotes: Vec<RemoteRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<Note>,
 }

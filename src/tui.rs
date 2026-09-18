@@ -911,6 +911,7 @@ impl App {
             resolution: None,
             created_at: now,
             updated_at: now,
+            remotes: Vec::new(),
             notes: Vec::new(),
         };
         if let Err(e) = self.store.save(&mut item).map_err(|e| e.to_string()) {
@@ -1048,7 +1049,12 @@ impl App {
                     Some(s) => format!("S{s}"),
                     None => "  ".to_string(),
                 };
-                let left = format!("{mark} {id:<3} {kind:<4} {sev} {}", i.title);
+                let refs = match i.remotes.split_first() {
+                    None => String::new(),
+                    Some((first, [])) => format!(" \u{2192}{first}"),
+                    Some((first, rest)) => format!(" \u{2192}{first} +{}", rest.len()),
+                };
+                let left = format!("{mark} {id:<3} {kind:<4} {sev} {}{refs}", i.title);
                 row_line(left, author::name_of(&i.author), text_width)
             })
             .collect();
@@ -1156,14 +1162,17 @@ impl App {
 }
 
 /// Case-insensitive match of an already-lowercased `query` against an item's
-/// id, kind, title, author, and description.
+/// id, kind, title, author, description, and remote references.
 fn item_matches(i: &Item, query: &str) -> bool {
-    let hay = format!(
+    let mut hay = format!(
         "#{} {} {} {} {}",
         i.id, i.kind, i.title, i.author, i.description
-    )
-    .to_lowercase();
-    hay.contains(query)
+    );
+    for r in &i.remotes {
+        hay.push(' ');
+        hay.push_str(&r.to_string());
+    }
+    hay.to_lowercase().contains(query)
 }
 
 /// Border style for a pane, accented with [`FOCUS_COLOR`] when it holds focus.
@@ -1234,6 +1243,9 @@ fn detail_text(item: &Item) -> Text<'static> {
     }
     if let Some(r) = item.resolution {
         lines.push(Line::from(format!("resolution: {r}")));
+    }
+    for r in &item.remotes {
+        lines.push(Line::from(format!("remote: {}", r.labeled())));
     }
     lines.push(Line::from(format!(
         "created: {}   updated: {}",
@@ -1358,6 +1370,7 @@ mod list_tests {
             resolution: None,
             created_at: now,
             updated_at: now,
+            remotes: Vec::new(),
             notes: Vec::new(),
         }
     }

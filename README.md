@@ -44,6 +44,10 @@ bugs edit 2 --severity 1                    # set/change importance level
 bugs close 1 --resolution fixed             # fixed | wont-fix | duplicate | invalid | done
 bugs reopen 1
 bugs delete 3
+
+bugs link 1 sc#4821                         # point an item at an external tracker issue
+bugs new "Port the loader" --link sc#4821   # ...or link at creation time
+bugs unlink 1 sc#4821                       # drop one reference (--all drops every one)
 ```
 
 ## Storage layout
@@ -68,6 +72,10 @@ resolution = "fixed"    # only present once closed
 created_at = "..."
 updated_at = "..."
 
+[[remote]]              # optional; see "External trackers"
+backend = "sc"
+id = "4821"
+
 [[notes]]
 timestamp = "..."
 body = "Reproduced on Linux with an empty .txt"
@@ -75,6 +83,39 @@ body = "Reproduced on Linux with an empty .txt"
 
 Commands walk up from the current directory to find the nearest `.bugs/`, so
 they work from any subdirectory of your project.
+
+## External trackers
+
+An item can point at an issue in a tracker your team uses elsewhere — Shortcut,
+Redmine, whatever. The reference is written `backend#id`:
+
+```sh
+bugs link 1 sc#4821                         # attach a reference
+bugs link 1 sc#4821 --url https://app.shortcut.com/acme/story/4821
+bugs link 1 redmine#99                      # an item may reference more than one
+bugs unlink 1 sc#4821                       # drop one
+bugs unlink 1 --all                         # drop every reference on the item
+bugs new "Port the loader" --link sc#4821   # link while creating
+```
+
+References show up in `bugs list` as a `→sc#4821` marker, on their own line in
+`bugs show`, and in the TUI's detail pane — where `/` also searches them, so
+`/sc#4821` finds whichever item points at that story.
+
+A reference is **only a pointer**. No title, state, or comment thread from the
+remote issue is ever copied into the item file. That's deliberate:
+
+* nothing stored locally can drift out of date with the tracker,
+* there is no merge policy to get wrong, because nothing is duplicated,
+* and a `.bugs/` tree stays fully readable with no network and no credentials.
+
+The `#` in `backend#id` is required. Local ids and remote ids are both small
+integers, and a reference that can be mistaken for a local id would eventually
+be acted on as one.
+
+Ids are stored as strings, so trackers that don't number their issues (Jira's
+`PROJ-123`) work without a format change. Backend names are lowercased; ids are
+preserved exactly as the tracker spells them.
 
 ## Severity
 
@@ -115,7 +156,7 @@ j/k move · n new · c close · r reopen · d delete · a all/open · q quit
 | `Tab` / `Esc` / `Backspace` or `←` / `h` | leave the detail pane, back to the list |
 | `Space` | switch between split view and single view |
 | `v` | switch the split between side-by-side and stacked |
-| `/` | filter/search: type to narrow the list live (matches id, kind, title, author, description); Enter applies, Esc cancels |
+| `/` | filter/search: type to narrow the list live (matches id, kind, title, author, description, remote refs); Enter applies, Esc cancels |
 | `n` | new item (type a title, Enter to save, Esc to cancel) |
 | `e` | edit the selected item's title inline |
 | `E` | edit the description in `$EDITOR` |

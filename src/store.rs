@@ -191,6 +191,7 @@ mod fingerprint_tests {
             resolution: None,
             created_at: now,
             updated_at: now,
+            remotes: Vec::new(),
             notes: Vec::new(),
         }
     }

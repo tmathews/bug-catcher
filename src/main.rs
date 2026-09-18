@@ -1,6 +1,7 @@
 mod author;
 mod editor;
 mod model;
+mod remote;
 mod store;
 mod tui;
 
@@ -12,6 +13,7 @@ use chrono::Utc;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 
 use model::{Item, Kind, Resolution, Severity, State};
+use remote::RemoteRef;
 use store::Store;
 
 #[derive(Parser)]
@@ -47,6 +49,10 @@ enum Command {
     Edit(EditArgs),
     /// Add a note to an item's thread (omit the body to open your editor)
     Comment(CommentArgs),
+    /// Point an item at an issue in an external tracker (e.g. sc#4821)
+    Link(LinkArgs),
+    /// Drop an external tracker reference from an item
+    Unlink(UnlinkArgs),
     /// Close an item, optionally with a resolution
     Close(CloseArgs),
     /// Reopen a closed item
@@ -87,6 +93,9 @@ struct NewArgs {
     /// Open $EDITOR to write the description (seeded with --description if given)
     #[arg(short, long)]
     edit: bool,
+    /// Point the new item at a remote issue, written backend#id (e.g. sc#4821)
+    #[arg(long)]
+    link: Option<RemoteRef>,
 }
 
 #[derive(Args)]
@@ -145,6 +154,28 @@ struct CommentArgs {
 }
 
 #[derive(Args)]
+struct LinkArgs {
+    /// Local item id
+    id: u64,
+    /// Remote issue, written backend#id (e.g. sc#4821)
+    reference: RemoteRef,
+    /// Browse URL for the remote issue, recorded for offline display
+    #[arg(long)]
+    url: Option<String>,
+}
+
+#[derive(Args)]
+struct UnlinkArgs {
+    /// Local item id
+    id: u64,
+    /// Remote issue to unlink, written backend#id; omit together with --all
+    reference: Option<RemoteRef>,
+    /// Drop every reference on the item
+    #[arg(long)]
+    all: bool,
+}
+
+#[derive(Args)]
 struct CloseArgs {
     id: u64,
     /// Resolution: fixed, wont-fix, duplicate, invalid, done
@@ -196,6 +227,8 @@ fn run(cli: Cli) -> Result<(), String> {
         Command::Show { id } => cmd_show(&cwd, id),
         Command::Edit(args) => cmd_edit(&cwd, args),
         Command::Comment(args) => cmd_comment(&cwd, args),
+        Command::Link(args) => cmd_link(&cwd, args),
+        Command::Unlink(args) => cmd_unlink(&cwd, args),
         Command::Close(args) => cmd_close(&cwd, args),
         Command::Reopen { id } => cmd_reopen(&cwd, id),
         Command::Delete { id } => cmd_delete(&cwd, id),
@@ -253,10 +286,14 @@ fn cmd_new(cwd: &Path, args: NewArgs) -> Result<(), String> {
         resolution: None,
         created_at: now,
         updated_at: now,
+        remotes: args.link.into_iter().collect(),
         notes: Vec::new(),
     };
     store.save(&mut item).map_err(|e| e.to_string())?;
     println!("Created {} #{}: {}", item.kind, item.id, item.title);
+    for r in &item.remotes {
+        println!("Linked #{} \u{2192} {r}", item.id);
+    }
     Ok(())
 }
 
@@ -321,7 +358,16 @@ fn cmd_list(cwd: &Path, args: ListArgs) -> Result<(), String> {
             None => "S-".to_string(),
         };
         let who = truncate(author::name_of(&i.author), 14);
-        println!("{mark} {id:<4} {kind:<4} {sev:<3} {who:<14} {}{}{}", i.title, res, thread);
+        // Only the first reference fits a list row; the rest get a count.
+        let refs = match i.remotes.split_first() {
+            None => String::new(),
+            Some((first, [])) => format!(" \u{2192}{first}"),
+            Some((first, rest)) => format!(" \u{2192}{first} +{}", rest.len()),
+        };
+        println!(
+            "{mark} {id:<4} {kind:<4} {sev:<3} {who:<14} {}{}{}{}",
+            i.title, res, thread, refs
+        );
     }
     Ok(())
 }
@@ -343,6 +389,9 @@ fn cmd_show(cwd: &Path, id: u64) -> Result<(), String> {
     }
     if let Some(r) = item.resolution {
         println!("resolution: {r}");
+    }
+    for r in &item.remotes {
+        println!("remote:     {}", r.labeled());
     }
     println!("created:    {}", item.created_at.format("%Y-%m-%d %H:%M"));
     println!("updated:    {}", item.updated_at.format("%Y-%m-%d %H:%M"));
@@ -443,6 +492,65 @@ fn cmd_comment(cwd: &Path, args: CommentArgs) -> Result<(), String> {
     });
     store.save(&mut item).map_err(|e| e.to_string())?;
     println!("Added note to #{id} (thread now {} entries)", item.notes.len());
+    Ok(())
+}
+
+fn cmd_link(cwd: &Path, args: LinkArgs) -> Result<(), String> {
+    let store = open_store(cwd)?;
+    let mut item = store
+        .load(args.id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no item with id {}", args.id))?;
+
+    // Linking the same issue twice is a mistake rather than a no-op: the
+    // second one almost always means a typo in the id.
+    if item.remotes.iter().any(|r| r.same_target(&args.reference)) {
+        return Err(format!(
+            "#{} is already linked to {}",
+            item.id, args.reference
+        ));
+    }
+
+    let mut reference = args.reference;
+    reference.url = args.url;
+    let label = reference.to_string();
+    item.remotes.push(reference);
+    store.save(&mut item).map_err(|e| e.to_string())?;
+    println!("Linked #{} \u{2192} {label}", item.id);
+    Ok(())
+}
+
+fn cmd_unlink(cwd: &Path, args: UnlinkArgs) -> Result<(), String> {
+    let store = open_store(cwd)?;
+    let mut item = store
+        .load(args.id)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("no item with id {}", args.id))?;
+
+    if args.all {
+        if args.reference.is_some() {
+            return Err("pass either a reference or --all, not both".to_string());
+        }
+        let count = item.remotes.len();
+        if count == 0 {
+            return Err(format!("#{} has no remote references", item.id));
+        }
+        item.remotes.clear();
+        store.save(&mut item).map_err(|e| e.to_string())?;
+        let plural = if count == 1 { "reference" } else { "references" };
+        println!("Unlinked {count} {plural} from #{}", item.id);
+        return Ok(());
+    }
+
+    let reference = args
+        .reference
+        .ok_or("pass a reference to unlink, or --all to drop every one")?;
+    let Some(pos) = item.remotes.iter().position(|r| r.same_target(&reference)) else {
+        return Err(format!("#{} is not linked to {reference}", item.id));
+    };
+    item.remotes.remove(pos);
+    store.save(&mut item).map_err(|e| e.to_string())?;
+    println!("Unlinked {reference} from #{}", item.id);
     Ok(())
 }
 

@@ -173,6 +173,69 @@ while a bare `bugs config --name/--email` writes your **personal** identity
 fallback in your OS config directory. Different owners, so different files —
 each command prints which one it touched.
 
+### Reading the tracker
+
+Once a backend is configured, `bugs backend` reads from it:
+
+```sh
+bugs backend list                          # what's in progress
+bugs backend list --state backlog --kind bug --limit 20
+bugs backend list --label rendering
+bugs backend show sc#4821                  # one issue, with its comment thread
+bugs backend show 4821 --backend sc        # same, bare id
+```
+
+The usual workflow is browse, then link:
+
+```sh
+bugs backend list --kind bug               # find the issue
+bugs new "Sky pops on camera pan" -k bug --link sc#2951
+bugs show 1 --remote                       # local item, then the issue it points at
+```
+
+**`bugs backend` is the only part of the tool that uses the network**, together
+with `bugs show --remote`. Everything else — `list`, `show`, `link`, the TUI —
+reads local files, works offline, and needs no credentials. That line is worth
+remembering: it's why the TUI never blocks on a tracker being reachable.
+
+`bugs show --remote` resolves each reference independently, so one unreachable
+tracker reports in place and the rest still display.
+
+#### What a listing filters on
+
+`--state` (`unstarted`, `started`, `backlog`, `done`), `--kind` in the
+tracker's own vocabulary, and `--label`. With no `--state`, listings default to
+`started`, since an unfiltered listing of a real workspace is thousands of rows;
+the filter actually applied is always printed above the results, so a short
+listing never reads as an empty tracker.
+
+There's deliberately no command that fetches every locally-linked issue at once.
+Shortcut's query endpoint filters on attributes and has no "these ids" filter,
+so that would be one request per item — and it buys little, since
+`bugs show --remote` already covers the case you actually hit.
+
+#### Status is readable, not writable
+
+A listing shows `unstarted` / `started` / `done`. That's derived from the
+tracker's own workflow state, which is why it needs no configuration.
+
+Setting state is a different matter and isn't supported: both Shortcut and
+Redmine key "closed" on workspace-configured ids that mean nothing across
+installations, so there's no honest portable mapping. `bugs close` closes the
+local item and leaves the tracker alone.
+
+### Build without backends
+
+The Shortcut backend is on by default. For the original dependency-light build:
+
+```sh
+cargo build --release --no-default-features
+```
+
+That binary keeps `link`, `unlink`, and the `[[remote]]` format — references are
+just text — and reports that no backend support is compiled in if you ask it to
+reach a tracker.
+
 ## Severity
 
 Items carry an optional **severity** (importance) on a `0..=5` scale, where **0 is

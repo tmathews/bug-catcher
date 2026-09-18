@@ -132,6 +132,22 @@ Setting backends up is the human's job — do **not** run `bugs config backend
 add/set/remove` unless asked to. It writes `.bugs/config.toml`, which is
 committed and shared with everyone on the project.
 
+To read a linked issue — its description, status, and comment thread:
+
+```sh
+bugs backend show sc#4821         # one external issue
+bugs show <ID> --remote           # a local item, then the issues it references
+bugs backend list --kind bug      # browse the tracker to find an id
+```
+
+These are the **only** commands that use the network; they need the backend's
+token present in the environment and will fail cleanly if it isn't. Everything
+else works offline.
+
+Read remote issues for context, but do not copy what you find into the local
+item's description or thread — the reference is the record. And `bugs close`
+only closes the local item; it does not touch the tracker.
+
 ## 6. Guardrails for agents
 
 - **Always** set `BUGS_AUTHOR` on writing commands. Never hand-edit the

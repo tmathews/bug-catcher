@@ -1,8 +1,11 @@
 mod author;
+mod backend;
 mod config;
 mod editor;
 mod model;
 mod remote;
+#[cfg(feature = "shortcut")]
+mod shortcut;
 mod store;
 mod tui;
 
@@ -13,6 +16,7 @@ use std::process::ExitCode;
 use chrono::Utc;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 
+use backend::{ListFilter, RemoteTicket};
 use config::{BackendConfig, ProjectConfig};
 use model::{Item, Kind, Resolution, Severity, State};
 use remote::RemoteRef;
@@ -46,7 +50,7 @@ enum Command {
     /// List items
     List(ListArgs),
     /// Show a single item with its full thread
-    Show { id: u64 },
+    Show(ShowArgs),
     /// Edit an item's fields
     Edit(EditArgs),
     /// Add a note to an item's thread (omit the body to open your editor)
@@ -55,6 +59,8 @@ enum Command {
     Link(LinkArgs),
     /// Drop an external tracker reference from an item
     Unlink(UnlinkArgs),
+    /// Read issues from an external tracker (the only commands that use the network)
+    Backend(RemoteArgs),
     /// Close an item, optionally with a resolution
     Close(CloseArgs),
     /// Reopen a closed item
@@ -218,6 +224,57 @@ struct CommentArgs {
 }
 
 #[derive(Args)]
+struct ShowArgs {
+    id: u64,
+    /// Also fetch and show the external issues this item references (network)
+    #[arg(long)]
+    remote: bool,
+}
+
+#[derive(Args)]
+struct RemoteArgs {
+    #[command(subcommand)]
+    command: RemoteCommand,
+}
+
+#[derive(Subcommand)]
+enum RemoteCommand {
+    /// List issues in the tracker
+    List(RemoteListArgs),
+    /// Show one issue in full, including its comment thread
+    Show(RemoteShowArgs),
+}
+
+#[derive(Args)]
+struct RemoteListArgs {
+    /// Backend to talk to (default: the project's default backend)
+    #[arg(long)]
+    backend: Option<String>,
+    /// Workflow position: unstarted, started, backlog, done. Repeatable;
+    /// defaults to `started`
+    #[arg(long)]
+    state: Vec<String>,
+    /// Issue type in the tracker's own words (e.g. bug, feature, chore)
+    #[arg(long)]
+    kind: Option<String>,
+    /// Only issues carrying this label
+    #[arg(long)]
+    label: Option<String>,
+    /// Most rows to print
+    #[arg(long, default_value_t = 50)]
+    limit: usize,
+}
+
+#[derive(Args)]
+struct RemoteShowArgs {
+    /// Issue to show: backend#id (e.g. sc#4821), or a bare id with --backend
+    reference: String,
+    /// Backend to talk to, when the reference is a bare id
+    #[arg(long)]
+    backend: Option<String>,
+}
+
+#[derive(Args)]
 struct LinkArgs {
     /// Local item id
     id: u64,
@@ -288,11 +345,12 @@ fn run(cli: Cli) -> Result<(), String> {
         Command::Init => cmd_init(&cwd),
         Command::New(args) => cmd_new(&cwd, args),
         Command::List(args) => cmd_list(&cwd, args),
-        Command::Show { id } => cmd_show(&cwd, id),
+        Command::Show(args) => cmd_show(&cwd, args),
         Command::Edit(args) => cmd_edit(&cwd, args),
         Command::Comment(args) => cmd_comment(&cwd, args),
         Command::Link(args) => cmd_link(&cwd, args),
         Command::Unlink(args) => cmd_unlink(&cwd, args),
+        Command::Backend(args) => cmd_backend(&cwd, args),
         Command::Close(args) => cmd_close(&cwd, args),
         Command::Reopen { id } => cmd_reopen(&cwd, id),
         Command::Delete { id } => cmd_delete(&cwd, id),
@@ -436,7 +494,8 @@ fn cmd_list(cwd: &Path, args: ListArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_show(cwd: &Path, id: u64) -> Result<(), String> {
+fn cmd_show(cwd: &Path, args: ShowArgs) -> Result<(), String> {
+    let id = args.id;
     let store = open_store(cwd)?;
     let item = store
         .load(id)
@@ -474,7 +533,146 @@ fn cmd_show(cwd: &Path, id: u64) -> Result<(), String> {
             println!("{}", note.body);
         }
     }
+
+    // Everything above came off the local disk. Only --remote reaches out, and
+    // only for the references this item already carries.
+    if args.remote {
+        if item.remotes.is_empty() {
+            println!("\n(no remote references on this item)");
+            return Ok(());
+        }
+        let cfg = ProjectConfig::load(store.root())?;
+        for r in &item.remotes {
+            println!("\n=== {r} ===");
+            // One unreachable tracker shouldn't hide the others, so a failure
+            // is reported in place and the remaining references still resolve.
+            match backend::open(&cfg, &r.backend).and_then(|b| b.show(&r.id)) {
+                Ok(ticket) => print_remote_ticket(&ticket),
+                Err(e) => println!("error: {e}"),
+            }
+        }
+    }
     Ok(())
+}
+
+/// Render a fetched issue. Nothing here is written back to the item file —
+/// see [`backend::RemoteTicket`].
+fn print_remote_ticket(t: &RemoteTicket) {
+    println!("{} [{}]", t.title, t.status);
+    if let Some(kind) = &t.kind {
+        println!("type:    {kind}");
+    }
+    if !t.labels.is_empty() {
+        println!("labels:  {}", t.labels.join(", "));
+    }
+    if let Some(url) = &t.url {
+        println!("url:     {url}");
+    }
+    if !t.description.is_empty() {
+        println!("\n{}", t.description.trim_end());
+    }
+    if !t.comments.is_empty() {
+        println!("\n--- remote thread ({}) ---", t.comments.len());
+        for c in &t.comments {
+            let when = c
+                .timestamp
+                .map(|ts| ts.format("%Y-%m-%d %H:%M").to_string())
+                .unwrap_or_else(|| "unknown date".to_string());
+            let who = c
+                .author
+                .as_deref()
+                .map(|a| format!(" \u{2014} {a}"))
+                .unwrap_or_default();
+            println!("\n[{when}]{who}");
+            println!("{}", c.body.trim_end());
+        }
+    }
+}
+
+fn cmd_backend(cwd: &Path, args: RemoteArgs) -> Result<(), String> {
+    let store = open_store(cwd)?;
+    let cfg = ProjectConfig::load(store.root())?;
+
+    match args.command {
+        RemoteCommand::List(args) => {
+            let alias = backend::resolve_alias(&cfg, args.backend.as_deref())?;
+            let backend = backend::open(&cfg, alias)?;
+            // Default to work in flight: an unfiltered listing of a real
+            // workspace is thousands of rows and useful to nobody.
+            let states = if args.state.is_empty() {
+                vec!["started".to_string()]
+            } else {
+                args.state.clone()
+            };
+            let filter = ListFilter {
+                states: states.clone(),
+                kind: args.kind.clone(),
+                label: args.label.clone(),
+            };
+            let tickets = backend.list(&filter)?;
+
+            // Say what was asked for, so a short listing never reads as "the
+            // tracker is empty" when it was really the default filter.
+            let mut applied = vec![format!("state={}", states.join("/"))];
+            if let Some(k) = &args.kind {
+                applied.push(format!("type={k}"));
+            }
+            if let Some(l) = &args.label {
+                applied.push(format!("label={l}"));
+            }
+            println!("{alias}: {} ({})", plural(tickets.len(), "issue"), applied.join(", "));
+
+            for t in tickets.iter().take(args.limit) {
+                let kind = t.kind.clone().unwrap_or_default();
+                let reference = format!("{alias}#{}", t.id);
+                let status = t.status.to_string();
+                println!("{reference:<12} {status:<10} {kind:<8} {}", t.title);
+            }
+            if tickets.len() > args.limit {
+                println!(
+                    "({} more not shown; raise --limit to see them)",
+                    tickets.len() - args.limit
+                );
+            }
+            if !tickets.is_empty() {
+                println!("\nLink one to a local item: bugs link <item-id> {alias}#<issue-id>");
+            }
+        }
+
+        RemoteCommand::Show(args) => {
+            // Accept the `backend#id` spelling, or a bare id alongside
+            // --backend for when you're already working in one tracker.
+            let (alias, id) = match args.reference.parse::<remote::RemoteRef>() {
+                Ok(r) => (r.backend, r.id),
+                Err(e) => {
+                    if args.reference.chars().all(|c| c.is_ascii_digit())
+                        && !args.reference.is_empty()
+                    {
+                        (
+                            backend::resolve_alias(&cfg, args.backend.as_deref())?.to_string(),
+                            args.reference.clone(),
+                        )
+                    } else {
+                        return Err(e);
+                    }
+                }
+            };
+            let backend = backend::open(&cfg, &alias)?;
+            let ticket = backend.show(&id)?;
+            println!("{alias}#{}", ticket.id);
+            print_remote_ticket(&ticket);
+        }
+    }
+    Ok(())
+}
+
+/// "1 issue" / "3 issues".
+fn plural(n: usize, noun: &str) -> String {
+    if n == 1 {
+        format!("{n} {noun}")
+    } else {
+        format!("{n} {noun}s")
+    }
 }
 
 fn cmd_edit(cwd: &Path, args: EditArgs) -> Result<(), String> {

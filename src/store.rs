@@ -45,15 +45,17 @@ pub struct DirFingerprint {
 
 /// A handle to an on-disk tracker database (a `.bugs` directory).
 pub struct Store {
+    root: PathBuf,
     items_dir: PathBuf,
 }
 
 impl Store {
     /// Create a new tracker rooted at `dir/.bugs`, initializing directories.
     pub fn init(dir: &Path) -> io::Result<Store> {
-        let items_dir = dir.join(DATA_DIR).join(ITEMS_SUBDIR);
+        let root = dir.join(DATA_DIR);
+        let items_dir = root.join(ITEMS_SUBDIR);
         fs::create_dir_all(&items_dir)?;
-        Ok(Store { items_dir })
+        Ok(Store { root, items_dir })
     }
 
     /// Locate an existing `.bugs` directory by walking up from `start`.
@@ -65,11 +67,18 @@ impl Store {
             if candidate.is_dir() {
                 return Some(Store {
                     items_dir: candidate.join(ITEMS_SUBDIR),
+                    root: candidate,
                 });
             }
             cur = dir.parent();
         }
         None
+    }
+
+    /// The `.bugs` directory itself. Items live in a subdirectory of this;
+    /// project-level configuration sits directly inside it.
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     fn item_path(&self, id: u64) -> PathBuf {

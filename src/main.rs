@@ -1,4 +1,5 @@
 mod author;
+mod config;
 mod editor;
 mod model;
 mod remote;
@@ -12,6 +13,7 @@ use std::process::ExitCode;
 use chrono::Utc;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 
+use config::{BackendConfig, ProjectConfig};
 use model::{Item, Kind, Resolution, Severity, State};
 use remote::RemoteRef;
 use store::Store;
@@ -61,7 +63,7 @@ enum Command {
     Delete { id: u64 },
     /// Show the resolved author identity and where it comes from
     Whoami,
-    /// View or set the fallback author identity (stored in your app config dir)
+    /// Configure your fallback author identity, or this project's backends
     Config(ConfigArgs),
     /// Launch the interactive terminal UI
     Tui,
@@ -75,6 +77,68 @@ struct ConfigArgs {
     /// Set the fallback author email
     #[arg(long)]
     email: Option<String>,
+    #[command(subcommand)]
+    command: Option<ConfigCommand>,
+}
+
+#[derive(Subcommand)]
+enum ConfigCommand {
+    /// Manage this project's external tracker backends (.bugs/config.toml)
+    Backend {
+        #[command(subcommand)]
+        command: BackendCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum BackendCommand {
+    /// Configure a new backend
+    Add(BackendAddArgs),
+    /// Show the configured backends
+    List,
+    /// Change an existing backend
+    Set(BackendSetArgs),
+    /// Remove a backend
+    Remove {
+        /// Alias of the backend to remove
+        alias: String,
+    },
+}
+
+#[derive(Args)]
+struct BackendAddArgs {
+    /// Alias used in references, e.g. the `sc` in sc#4821
+    alias: String,
+    /// Which tracker this is: shortcut, redmine, ...
+    #[arg(long)]
+    kind: String,
+    /// Environment variable holding the API token (default: <KIND>_API_KEY)
+    #[arg(long)]
+    token_env: Option<String>,
+    /// Backend-specific setting; repeatable (e.g. --set workspace=acme)
+    #[arg(long = "set", value_name = "KEY=VALUE")]
+    settings: Vec<String>,
+}
+
+#[derive(Args)]
+struct BackendSetArgs {
+    /// Alias of the backend to change
+    alias: String,
+    /// Change which tracker this is
+    #[arg(long)]
+    kind: Option<String>,
+    /// Change the environment variable holding the API token
+    #[arg(long)]
+    token_env: Option<String>,
+    /// Set a backend-specific setting; repeatable
+    #[arg(long = "set", value_name = "KEY=VALUE")]
+    settings: Vec<String>,
+    /// Remove a backend-specific setting; repeatable
+    #[arg(long = "unset", value_name = "KEY")]
+    unset: Vec<String>,
+    /// Make this the backend commands use when none is named
+    #[arg(long)]
+    default: bool,
 }
 
 #[derive(Args)]
@@ -590,6 +654,144 @@ fn cmd_delete(cwd: &Path, id: u64) -> Result<(), String> {
     }
 }
 
+fn cmd_config_backend(cwd: &Path, command: BackendCommand) -> Result<(), String> {
+    let store = open_store(cwd)?;
+    let bugs_dir = store.root().to_path_buf();
+    let mut cfg = ProjectConfig::load(&bugs_dir)?;
+
+    match command {
+        BackendCommand::List => {
+            if cfg.backends.is_empty() {
+                println!("No backends configured.");
+                println!("Add one with: bugs config backend add <alias> --kind <tracker>");
+                return Ok(());
+            }
+            for (alias, b) in &cfg.backends {
+                // Report whether the token is *present*, never what it is —
+                // "configured but the variable is unset" is the common
+                // failure and is otherwise invisible until a command fails.
+                let present = std::env::var(&b.token_env)
+                    .is_ok_and(|v| !v.trim().is_empty());
+                let token = if present { "set" } else { "NOT SET" };
+                let default = if cfg.default_backend.as_deref() == Some(alias.as_str()) {
+                    "  (default)"
+                } else {
+                    ""
+                };
+                // "NAME=set" would read as the variable holding the literal
+                // text "set"; this file must never suggest it holds a value.
+                println!(
+                    "{alias}  kind={}  token: {} ({token}){default}",
+                    b.kind, b.token_env
+                );
+                for (k, v) in &b.settings {
+                    println!("    {k} = {v}");
+                }
+            }
+            return Ok(());
+        }
+
+        BackendCommand::Add(args) => {
+            // Validated with the same rules a reference must satisfy, so an
+            // alias can never be configurable but unlinkable.
+            let alias = remote::normalize_backend(&args.alias)?;
+            let kind = remote::normalize_backend(&args.kind)
+                .map_err(|e| e.replace("backend name", "backend kind"))?;
+            if cfg.backends.contains_key(&alias) {
+                return Err(format!(
+                    "backend '{alias}' already exists; change it with `bugs config backend set {alias}`"
+                ));
+            }
+            let token_env = args
+                .token_env
+                .unwrap_or_else(|| config::default_token_env(&kind));
+            let mut settings = toml::Table::new();
+            for raw in &args.settings {
+                let (k, v) = config::parse_setting(raw)?;
+                settings.insert(k, v);
+            }
+            cfg.backends.insert(
+                alias.clone(),
+                BackendConfig { kind, token_env: token_env.clone(), settings },
+            );
+            // The first backend becomes the default, so a single-backend
+            // project never has to name one.
+            if cfg.default_backend.is_none() {
+                cfg.default_backend = Some(alias.clone());
+            }
+            let path = cfg.save(&bugs_dir)?;
+            println!("Added backend '{alias}' to {}", path.display());
+            println!("Reference its issues as {alias}#<id>, e.g. `bugs link 1 {alias}#4821`.");
+            if std::env::var(&token_env).is_ok_and(|v| !v.trim().is_empty()) {
+                println!("Token: {token_env} is set.");
+            } else {
+                println!("Token: {token_env} is not set in this environment yet.");
+            }
+        }
+
+        BackendCommand::Set(args) => {
+            let alias = remote::normalize_backend(&args.alias)?;
+            let Some(backend) = cfg.backends.get_mut(&alias) else {
+                return Err(format!("no backend '{alias}' is configured"));
+            };
+            let mut changed = false;
+            if let Some(kind) = args.kind {
+                backend.kind = remote::normalize_backend(&kind)
+                    .map_err(|e| e.replace("backend name", "backend kind"))?;
+                changed = true;
+            }
+            if let Some(env) = args.token_env {
+                backend.token_env = env;
+                changed = true;
+            }
+            for raw in &args.settings {
+                let (k, v) = config::parse_setting(raw)?;
+                backend.settings.insert(k, v);
+                changed = true;
+            }
+            for key in &args.unset {
+                if backend.settings.remove(key).is_none() {
+                    return Err(format!("backend '{alias}' has no setting '{key}'"));
+                }
+                changed = true;
+            }
+            if args.default {
+                cfg.default_backend = Some(alias.clone());
+                changed = true;
+            }
+            if !changed {
+                return Err(
+                    "nothing to change — pass at least one of --kind, --token-env, --set, --unset, --default"
+                        .to_string(),
+                );
+            }
+            let path = cfg.save(&bugs_dir)?;
+            println!("Updated backend '{alias}' in {}", path.display());
+        }
+
+        BackendCommand::Remove { alias } => {
+            let alias = remote::normalize_backend(&alias)?;
+            if cfg.backends.remove(&alias).is_none() {
+                return Err(format!("no backend '{alias}' is configured"));
+            }
+            // Never leave the default pointing at a backend that's gone; fall
+            // back to the sole survivor when there is exactly one.
+            if cfg.default_backend.as_deref() == Some(alias.as_str()) {
+                cfg.default_backend = match cfg.backends.len() {
+                    1 => cfg.backends.keys().next().cloned(),
+                    _ => None,
+                };
+            }
+            let path = cfg.save(&bugs_dir)?;
+            println!("Removed backend '{alias}' from {}", path.display());
+            // Items keep their references: a reference is just text, and
+            // dropping the wiring shouldn't quietly rewrite tracked items.
+            println!("Existing {alias}#<id> references on items were left alone.");
+        }
+    }
+    Ok(())
+}
+
 fn cmd_whoami(cwd: &Path) -> Result<(), String> {
     let resolved = author::resolve(cwd);
     println!("{}", resolved.field);
@@ -598,6 +800,14 @@ fn cmd_whoami(cwd: &Path) -> Result<(), String> {
 }
 
 fn cmd_config(cwd: &Path, args: ConfigArgs) -> Result<(), String> {
+    // `bugs config backend ...` writes the project's committed config; the
+    // bare `bugs config` below writes your personal identity fallback. Two
+    // destinations under one command, because they answer to different owners
+    // — every message below names the file it touched.
+    if let Some(ConfigCommand::Backend { command }) = args.command {
+        return cmd_config_backend(cwd, command);
+    }
+
     // With a --name/--email flag, update the stored fallback identity.
     if args.name.is_some() || args.email.is_some() {
         let mut cfg = author::load_stored();

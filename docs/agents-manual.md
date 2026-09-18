@@ -122,6 +122,16 @@ Only link to an id the user gave you or that you read from the repository. Never
 guess an issue number: a plausible-looking wrong id is worse than no link,
 because it reads as verified.
 
+Valid aliases come from the project's configuration:
+
+```sh
+bugs config backend list          # read-only; shows the aliases you may use
+```
+
+Setting backends up is the human's job — do **not** run `bugs config backend
+add/set/remove` unless asked to. It writes `.bugs/config.toml`, which is
+committed and shared with everyone on the project.
+
 ## 6. Guardrails for agents
 
 - **Always** set `BUGS_AUTHOR` on writing commands. Never hand-edit the

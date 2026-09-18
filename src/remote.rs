@@ -3,6 +3,29 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+/// Check a backend alias and return it normalized.
+///
+/// Configuration and references share this deliberately: an alias you can
+/// configure but not write in a `backend#id` reference would be useless, so
+/// both sides are held to one set of rules. Aliases are lowercased because
+/// they're matched against configuration; issue ids never are, because they
+/// belong to the tracker.
+pub fn normalize_backend(alias: &str) -> Result<String, String> {
+    let alias = alias.trim().to_ascii_lowercase();
+    if alias.is_empty() {
+        return Err("backend name may not be empty".to_string());
+    }
+    if !alias
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(format!(
+            "backend name '{alias}' may only contain letters, digits, '-' and '_'"
+        ));
+    }
+    Ok(alias)
+}
+
 /// A pointer from a local item to an issue in someone else's tracker.
 ///
 /// Deliberately *only* a pointer. No title, no state, no timestamps, no thread
@@ -75,20 +98,12 @@ impl FromStr for RemoteRef {
                 "remote reference '{s}' must be written backend#id (e.g. sc#4821)"
             ));
         };
-        let backend = backend.trim().to_ascii_lowercase();
-        let id = id.trim();
-
-        if backend.is_empty() {
+        if backend.trim().is_empty() {
             return Err(format!("remote reference '{s}' is missing a backend name"));
         }
-        if !backend
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
-            return Err(format!(
-                "backend name '{backend}' may only contain letters, digits, '-' and '_'"
-            ));
-        }
+        let backend = normalize_backend(backend)?;
+        let id = id.trim();
+
         if id.is_empty() {
             return Err(format!("remote reference '{s}' is missing an issue id"));
         }
@@ -164,6 +179,20 @@ mod tests {
         assert!(bare.same_target(&linked));
         assert!(!bare.same_target(&"sc#4822".parse().unwrap()));
         assert!(!bare.same_target(&"redmine#4821".parse().unwrap()));
+    }
+
+    /// Anything configurable must also be writable as a reference; the shared
+    /// validator is what keeps that true.
+    #[test]
+    fn configurable_aliases_are_linkable_aliases() {
+        for good in ["sc", "redmine", "my-tracker", "jira_2"] {
+            let alias = normalize_backend(good).unwrap();
+            let r: RemoteRef = format!("{alias}#1").parse().unwrap();
+            assert_eq!(r.backend, alias);
+        }
+        for bad in ["", "  ", "two words", "has.dot", "sc#x"] {
+            assert!(normalize_backend(bad).is_err(), "'{bad}' must be rejected");
+        }
     }
 
     /// Round-trips through the on-disk form the item file actually uses.

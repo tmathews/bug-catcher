@@ -54,6 +54,7 @@ bugs unlink 1 sc#4821                       # drop one reference (--all drops ev
 
 ```
 .bugs/
+  config.toml     # project settings: external tracker backends (committed)
   items/
     1.toml
     2.toml
@@ -116,6 +117,61 @@ be acted on as one.
 Ids are stored as strings, so trackers that don't number their issues (Jira's
 `PROJ-123`) work without a format change. Backend names are lowercased; ids are
 preserved exactly as the tracker spells them.
+
+### Configuring a backend
+
+A reference works on its own — `bugs link` accepts any well-formed alias, so a
+teammate without a tracker configured can still read the file. Configuration is
+what lets `bugs` eventually *talk* to that tracker:
+
+```sh
+bugs config backend add sc --kind shortcut --set workspace=acme
+bugs config backend add rm --kind redmine --token-env REDMINE_TOKEN \
+  --set host=https://redmine.acme.com --set project_id=42
+
+bugs config backend list            # aliases, kinds, and whether each token is present
+bugs config backend set sc --set default_group_id=500000 --unset workspace
+bugs config backend set rm --default
+bugs config backend remove rm       # references on items are left alone
+```
+
+The alias is what you write in references — `sc` above makes `sc#4821` valid.
+It's held to the same spelling rules a reference is, so a configured backend is
+always a linkable one.
+
+This lands in `.bugs/config.toml`:
+
+```toml
+default_backend = "sc"
+
+[backends.sc]
+kind = "shortcut"
+token_env = "SHORTCUT_API_KEY"
+
+[backends.sc.settings]
+workspace = "acme"
+default_group_id = 500000
+```
+
+Two things worth knowing about that file:
+
+**It is committed, and holds no credentials.** A backend records the *name* of
+an environment variable to read its token from, never a token. `--token-env`
+defaults to `<KIND>_API_KEY`, so `--kind shortcut` picks up `SHORTCUT_API_KEY`
+on its own. Settings whose names look like credentials (`token`, `secret`,
+`password`, `api_key`, ...) are refused outright, because a secret committed
+once stays in the history.
+
+**`[settings]` is uninterpreted.** The values that vary per organization —
+Shortcut's group and workflow ids, Redmine's host, project and tracker ids —
+are exactly the ones no cross-tracker abstraction can model honestly, so they're
+absorbed here as opaque configuration and validated by the backend that
+understands them.
+
+Note that `bugs config backend ...` writes the **project's** committed config,
+while a bare `bugs config --name/--email` writes your **personal** identity
+fallback in your OS config directory. Different owners, so different files —
+each command prints which one it touched.
 
 ## Severity
 

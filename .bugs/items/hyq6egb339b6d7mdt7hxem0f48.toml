@@ -1,8 +1,10 @@
-id = 8
+id = "hyq6egb339b6d7mdt7hxem0f48"
+legacy_id = 8
 kind = "bug"
 title = "Ids can be reused if deleted"
 description = "You should not be able to reuse an id because stale references are then invalid."
 author = "Thomas Mathews <thomas.c.mathews@gmail.com>"
-state = "open"
+state = "closed"
+resolution = "fixed"
 created_at = "2026-08-06T17:35:53.962720500Z"
-updated_at = "2026-08-06T17:36:20.310952800Z"
+updated_at = "2026-10-05T21:05:21.424046121Z"

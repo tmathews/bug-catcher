@@ -1,4 +1,5 @@
-id = 3
+id = "zz7fsay2jhetb209y266yyzwnw"
+legacy_id = 3
 kind = "todo"
 title = "Should be able to keep details pane collapses between navigation"
 description = ""

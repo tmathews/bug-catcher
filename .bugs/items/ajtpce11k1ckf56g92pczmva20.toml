@@ -1,4 +1,5 @@
-id = 9
+id = "ajtpce11k1ckf56g92pczmva20"
+legacy_id = 9
 kind = "bug"
 title = "Ablility to archive items"
 description = "Sometimes we just want to archive and not delete items. This is handy if we want to clean the board of clutter. That is you want to see all completed and uncompleted but not archived (too old)."

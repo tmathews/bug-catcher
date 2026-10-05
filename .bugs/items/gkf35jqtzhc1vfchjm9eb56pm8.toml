@@ -1,4 +1,5 @@
-id = 4
+id = "gkf35jqtzhc1vfchjm9eb56pm8"
+legacy_id = 4
 kind = "bug"
 title = 'Should be able to modify cursor position in "new title"'
 description = ""

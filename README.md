@@ -3,8 +3,10 @@
 A tiny, file-based task/bug tracker you can commit alongside your project.
 
 Items (bugs, todos, notes) are stored as one TOML file per item under a `.bugs/`
-directory, so they diff cleanly and merge sanely in git or svn. IDs are simple
-incrementing integers.
+directory, so they diff cleanly and merge sanely in git or svn. Every item gets a
+collision-free id, so several branches, machines and people can file items at
+once; you refer to an item by a short prefix such as `k7q2` (see
+[Item ids](#item-ids)).
 
 ## Install / build
 
@@ -31,23 +33,26 @@ bugs list --severity 0                      # filter by importance level
 bugs list --mine                            # only items you authored
 bugs list --author babbage                  # filter by author (substring)
 
+bugs migrate --dry-run                      # move old numeric ids to new ones
+bugs migrate                                # (see "Item ids")
+
 bugs tui                                     # interactive terminal UI
 
-bugs show 1                                 # full detail + comment thread
-bugs comment 1 "Reproduced on Linux"        # append to the thread
-bugs comment 1                              # ...or omit the body to use $EDITOR
+bugs show k7q2                              # full detail + comment thread
+bugs comment k7q2 "Reproduced on Linux"     # append to the thread
+bugs comment k7q2                           # ...or omit the body to use $EDITOR
 
 bugs new "Big bug" --edit                   # write the description in $EDITOR
-bugs edit 1 --edit                          # revise the description in $EDITOR
-bugs edit 2 --title "New title" --description "..."
-bugs edit 2 --severity 1                    # set/change importance level
-bugs close 1 --resolution fixed             # fixed | wont-fix | duplicate | invalid | done
-bugs reopen 1
-bugs delete 3
+bugs edit k7q2 --edit                       # revise the description in $EDITOR
+bugs edit m3xa --title "New title" --description "..."
+bugs edit m3xa --severity 1                 # set/change importance level
+bugs close k7q2 --resolution fixed          # fixed | wont-fix | duplicate | invalid | done
+bugs reopen k7q2
+bugs delete m3xa
 
-bugs link 1 sc#4821                         # point an item at an external tracker issue
+bugs link k7q2 sc#4821                      # point an item at an external tracker issue
 bugs new "Port the loader" --link sc#4821   # ...or link at creation time
-bugs unlink 1 sc#4821                       # drop one reference (--all drops every one)
+bugs unlink k7q2 sc#4821                    # drop one reference (--all drops every one)
 ```
 
 ## Storage layout
@@ -55,15 +60,17 @@ bugs unlink 1 sc#4821                       # drop one reference (--all drops ev
 ```
 .bugs/
   config.toml     # project settings: external tracker backends (committed)
+  version         # on-disk format version
   items/
-    1.toml
-    2.toml
+    k7q2c9fhw4tam1x8v0bd3r6pzm.toml
+    m3xa5e0q1v2k8tnd7f4w6yhb9g.toml
 ```
 
 Each item file:
 
 ```toml
-id = 1
+id = "k7q2c9fhw4tam1x8v0bd3r6pzm"
+legacy_id = 1           # only on items migrated from a numeric id
 kind = "bug"
 title = "Crash on empty file open"
 description = "Segfaults when opening a zero-byte file."
@@ -85,17 +92,76 @@ body = "Reproduced on Linux with an empty .txt"
 Commands walk up from the current directory to find the nearest `.bugs/`, so
 they work from any subdirectory of your project.
 
+## Item ids
+
+An item's id is a random UUID (v4), written as 26 base32 characters instead
+of the usual 36-character hex. Ids are drawn at random rather than counted, so
+two branches, two machines or two contributors filing items at the same time
+never get the same id. With the old "highest number + 1" scheme they did, and
+the result was add/add merge conflicts or items silently overwriting each
+other.
+
+You never type the whole thing. Like a git hash, **any unique prefix** names an
+item, and `bugs list` prints the shortest prefix that is unique in the
+tracker, at least four characters:
+
+```sh
+bugs show k7q2        # or k7q, if that's still unique; #k7q2 and K7Q2 work too
+bugs show 9c4ff21b-bd9c-5fa5-b477-6ce711b358bb   # the standard UUID form also works
+```
+
+If a prefix matches more than one item, the command lists the candidates and
+does nothing.
+
+### Migrating a tracker from numeric ids
+
+Trackers created before this change name items `1.toml`, `2.toml`, ... with
+`id = 1`. A current `bugs` reads those files as they are, and prints a note
+until you migrate:
+
+```sh
+bugs migrate --dry-run     # show #1 → #k7q2 ... without touching anything
+bugs migrate               # rename the files and record each old number
+git add -A .bugs && git commit -m "Migrate bugs ids"
+```
+
+Each migrated item keeps its old number as `legacy_id`, so **old references
+keep working**: `bugs show 7` and `bugs show '#7'` still find the item that was #7.
+
+Migration is safe to repeat, and safe on several branches:
+
+* An old item's new id is **derived** from its number and creation time, not
+  drawn at random, so every branch and machine migrates it to the same id.
+* If a branch from before the migration is merged in later and brings back
+  `3.toml`, perhaps with new notes, `bugs` treats both files as one item.
+  `bugs migrate` (or any edit to that item) then combines them: the comment
+  threads and remote references are merged, and the other fields come from
+  whichever copy was edited last.
+* Two *different* items that both got `#7` on different branches were created
+  at different moments, so they get different ids. `bugs show 7` then asks
+  you which one you mean.
+
+**Rolling it out across several projects:**
+
+1. Install the new `bugs` everywhere first. It reads both formats, but an
+   older `bugs` cannot read the new ids.
+2. In each project, migrate on your main branch and commit. To do several at
+   once:
+   `for d in ~/dev/*/; do (cd "$d" && [ -d .bugs ] && bugs migrate); done`
+3. On other branches and machines, run `bugs migrate` again whenever the note
+   appears after a merge or rebase.
+
 ## External trackers
 
 An item can point at an issue in a tracker your team uses elsewhere — Shortcut,
 Redmine, whatever. The reference is written `backend#id`:
 
 ```sh
-bugs link 1 sc#4821                         # attach a reference
-bugs link 1 sc#4821 --url https://app.shortcut.com/acme/story/4821
-bugs link 1 redmine#99                      # an item may reference more than one
-bugs unlink 1 sc#4821                       # drop one
-bugs unlink 1 --all                         # drop every reference on the item
+bugs link k7q2 sc#4821                         # attach a reference
+bugs link k7q2 sc#4821 --url https://app.shortcut.com/acme/story/4821
+bugs link k7q2 redmine#99                      # an item may reference more than one
+bugs unlink k7q2 sc#4821                       # drop one
+bugs unlink k7q2 --all                         # drop every reference on the item
 bugs new "Port the loader" --link sc#4821   # link while creating
 ```
 
@@ -110,9 +176,10 @@ remote issue is ever copied into the item file. That's deliberate:
 * there is no merge policy to get wrong, because nothing is duplicated,
 * and a `.bugs/` tree stays fully readable with no network and no credentials.
 
-The `#` in `backend#id` is required. Local ids and remote ids are both small
-integers, and a reference that can be mistaken for a local id would eventually
-be acted on as one.
+The `#` in `backend#id` is required. Remote ids are often small integers, which
+is also what a local item's old [legacy number](#item-ids) looks like, so a
+reference that could be mistaken for a local id would eventually be acted on as
+one.
 
 Ids are stored as strings, so trackers that don't number their issues (Jira's
 `PROJ-123`) work without a format change. Backend names are lowercased; ids are
@@ -259,9 +326,9 @@ Levels outside `0..=5` (or non-integers) are rejected at the command line.
 
 ```
 ┌ items (open) ─────────────────────────────┐┌ detail ─────────────────────────────┐
-│▶ [ ] #1  bug  Engine loops     Ada Lovelace││#1 Engine loops forever  [open]      │
-│  [ ] #2  todo Bernoulli demo   Ada Lovelace││kind:   bug                          │
-│  [ ] #3  note Funding        Charles Babba…││author: Ada Lovelace <ada@x.io>      │
+│▶ [ ] #k7q2 bug  Engine loops   Ada Lovelace││#k7q2 Engine loops forever  [open]   │
+│  [ ] #m3xa todo Bernoulli demo Ada Lovelace││kind:   bug                          │
+│  [ ] #p9rd note Funding      Charles Babba…││author: Ada Lovelace <ada@x.io>      │
 └────────────────────────────────────────────┘└─────────────────────────────────────┘
 j/k move · n new · c close · r reopen · d delete · a all/open · q quit
 ```
@@ -275,7 +342,7 @@ j/k move · n new · c close · r reopen · d delete · a all/open · q quit
 | `Tab` / `Esc` / `Backspace` or `←` / `h` | leave the detail pane, back to the list |
 | `Space` | switch between split view and single view |
 | `v` | switch the split between side-by-side and stacked |
-| `/` | filter/search: type to narrow the list live (matches id, kind, title, author, description, remote refs); Enter applies, Esc cancels |
+| `/` | filter/search: type to narrow the list live (matches id or old #number, kind, title, author, description, remote refs); Enter applies, Esc cancels |
 | `n` | new item (type a title, Enter to save, Esc to cancel) |
 | `e` | edit the selected item's title inline |
 | `E` | edit the description in `$EDITOR` |
@@ -303,11 +370,11 @@ session:
 
   ```
   ┌ items (open) ───────────────────────────────────────────────────┐
-  │▶ [ ] #1  bug  Engine loops forever                Ada Lovelace  │
-  │  [ ] #2  todo Bernoulli number demo               Ada Lovelace  │
+  │▶ [ ] #k7q2 bug  Engine loops forever              Ada Lovelace  │
+  │  [ ] #m3xa todo Bernoulli number demo             Ada Lovelace  │
   └─────────────────────────────────────────────────────────────────┘
   ┌ detail ─────────────────────────────────────────────────────────┐
-  │#1 Engine loops forever  [open]                                  │
+  │#k7q2 Engine loops forever  [open]                               │
   │kind:   bug                                                      │
   └─────────────────────────────────────────────────────────────────┘
   ```

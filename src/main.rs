@@ -2,6 +2,7 @@ mod author;
 mod backend;
 mod config;
 mod editor;
+mod id;
 mod model;
 mod remote;
 #[cfg(feature = "shortcut")]
@@ -64,9 +65,21 @@ enum Command {
     /// Close an item, optionally with a resolution
     Close(CloseArgs),
     /// Reopen a closed item
-    Reopen { id: u64 },
+    Reopen {
+        /// Item id: a prefix such as k7q2, or an old number such as 7
+        id: String,
+    },
     /// Delete an item permanently
-    Delete { id: u64 },
+    Delete {
+        /// Item id: a prefix such as k7q2, or an old number such as 7
+        id: String,
+    },
+    /// Move items from old numeric ids to collision-free ones (safe to re-run)
+    Migrate {
+        /// Show what would change without touching any files
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Show the resolved author identity and where it comes from
     Whoami,
     /// Configure your fallback author identity, or this project's backends
@@ -192,7 +205,8 @@ struct ListArgs {
 
 #[derive(Args)]
 struct EditArgs {
-    id: u64,
+    /// Item id: a prefix such as k7q2, or an old number such as 7
+    id: String,
     /// New title
     #[arg(short, long)]
     title: Option<String>,
@@ -218,14 +232,16 @@ struct EditArgs {
 
 #[derive(Args)]
 struct CommentArgs {
-    id: u64,
+    /// Item id: a prefix such as k7q2, or an old number such as 7
+    id: String,
     /// Note body; if omitted, your $EDITOR opens to compose it
     body: Option<String>,
 }
 
 #[derive(Args)]
 struct ShowArgs {
-    id: u64,
+    /// Item id: a prefix such as k7q2, or an old number such as 7
+    id: String,
     /// Also fetch and show the external issues this item references (network)
     #[arg(long)]
     remote: bool,
@@ -276,8 +292,8 @@ struct RemoteShowArgs {
 
 #[derive(Args)]
 struct LinkArgs {
-    /// Local item id
-    id: u64,
+    /// Local item id: a prefix such as k7q2, or an old number such as 7
+    id: String,
     /// Remote issue, written backend#id (e.g. sc#4821)
     reference: RemoteRef,
     /// Browse URL for the remote issue, recorded for offline display
@@ -287,8 +303,8 @@ struct LinkArgs {
 
 #[derive(Args)]
 struct UnlinkArgs {
-    /// Local item id
-    id: u64,
+    /// Local item id: a prefix such as k7q2, or an old number such as 7
+    id: String,
     /// Remote issue to unlink, written backend#id; omit together with --all
     reference: Option<RemoteRef>,
     /// Drop every reference on the item
@@ -298,7 +314,8 @@ struct UnlinkArgs {
 
 #[derive(Args)]
 struct CloseArgs {
-    id: u64,
+    /// Item id: a prefix such as k7q2, or an old number such as 7
+    id: String,
     /// Resolution: fixed, wont-fix, duplicate, invalid, done
     #[arg(short, long, default_value = "fixed")]
     resolution: Resolution,
@@ -352,8 +369,9 @@ fn run(cli: Cli) -> Result<(), String> {
         Command::Unlink(args) => cmd_unlink(&cwd, args),
         Command::Backend(args) => cmd_backend(&cwd, args),
         Command::Close(args) => cmd_close(&cwd, args),
-        Command::Reopen { id } => cmd_reopen(&cwd, id),
-        Command::Delete { id } => cmd_delete(&cwd, id),
+        Command::Reopen { id } => cmd_reopen(&cwd, &id),
+        Command::Delete { id } => cmd_delete(&cwd, &id),
+        Command::Migrate { dry_run } => cmd_migrate(&cwd, dry_run),
         Command::Whoami => cmd_whoami(&cwd),
         Command::Config(args) => cmd_config(&cwd, args),
         Command::Tui => tui::run(&cwd),
@@ -370,10 +388,46 @@ fn truncate(s: &str, max: usize) -> String {
     out
 }
 
-/// Open an existing tracker or fail with a friendly hint.
+/// Open an existing tracker or fail with a friendly hint. Nudges toward
+/// `bugs migrate` while any items still use old numeric ids.
 fn open_store(cwd: &Path) -> Result<Store, String> {
-    Store::discover(cwd)
-        .ok_or_else(|| "no tracker found. Run `bugs init` first.".to_string())
+    let store = discover_store(cwd)?;
+    match store.legacy_count() {
+        0 => {}
+        1 => eprintln!("note: 1 item uses an old numeric id \u{2014} run `bugs migrate`"),
+        n => eprintln!("note: {n} items use old numeric ids \u{2014} run `bugs migrate`"),
+    }
+    Ok(store)
+}
+
+/// [`open_store`] without the migration nudge.
+fn discover_store(cwd: &Path) -> Result<Store, String> {
+    let store = Store::discover(cwd)
+        .ok_or_else(|| "no tracker found. Run `bugs init` first.".to_string())?;
+    let version = store.format_version().map_err(|e| e.to_string())?;
+    if version > store::FORMAT_VERSION {
+        return Err(format!(
+            "this tracker uses format {version}, newer than this build of bugs understands \
+             ({}); upgrade bugs",
+            store::FORMAT_VERSION
+        ));
+    }
+    Ok(store)
+}
+
+/// Every item on disk, and the length ids print at across them.
+fn load_with_id_len(store: &Store) -> Result<(Vec<Item>, usize), String> {
+    let items = store.load_all().map_err(|e| e.to_string())?;
+    let len = id::abbrev_len(items.iter().map(|i| &i.id));
+    Ok((items, len))
+}
+
+/// The item a user-typed id names (see [`store::resolve`]), and the length
+/// ids print at.
+fn find(store: &Store, query: &str) -> Result<(Item, usize), String> {
+    let (items, len) = load_with_id_len(store)?;
+    let item = store::resolve(&items, query)?.clone();
+    Ok((item, len))
 }
 
 fn cmd_init(cwd: &Path) -> Result<(), String> {
@@ -384,7 +438,6 @@ fn cmd_init(cwd: &Path) -> Result<(), String> {
 
 fn cmd_new(cwd: &Path, args: NewArgs) -> Result<(), String> {
     let store = open_store(cwd)?;
-    let id = store.next_id().map_err(|e| e.to_string())?;
 
     let description = if args.edit {
         let seed = format!(
@@ -396,32 +449,23 @@ fn cmd_new(cwd: &Path, args: NewArgs) -> Result<(), String> {
         args.description
     };
 
-    let now = Utc::now();
-    let mut item = Item {
-        id,
-        kind: args.kind,
-        title: args.title,
-        description,
-        author: author::resolve(cwd).field,
-        severity: args.severity,
-        state: State::Open,
-        resolution: None,
-        created_at: now,
-        updated_at: now,
-        remotes: args.link.into_iter().collect(),
-        notes: Vec::new(),
-    };
-    store.save(&mut item).map_err(|e| e.to_string())?;
-    println!("Created {} #{}: {}", item.kind, item.id, item.title);
+    let mut item = Item::new(args.kind, args.title, author::resolve(cwd).field);
+    item.description = description;
+    item.severity = args.severity;
+    item.remotes = args.link.into_iter().collect();
+    store.create(&mut item).map_err(|e| e.to_string())?;
+    let (_, len) = load_with_id_len(&store)?;
+    let id = item.id.short(len);
+    println!("Created {} #{id}: {}", item.kind, item.title);
     for r in &item.remotes {
-        println!("Linked #{} \u{2192} {r}", item.id);
+        println!("Linked #{id} \u{2192} {r}");
     }
     Ok(())
 }
 
 fn cmd_list(cwd: &Path, args: ListArgs) -> Result<(), String> {
     let store = open_store(cwd)?;
-    let items = store.load_all().map_err(|e| e.to_string())?;
+    let (items, id_len) = load_with_id_len(&store)?;
 
     // Build an author query from --author, or from --mine (the resolved
     // identity, keyed on email when we have one, else the name).
@@ -473,7 +517,7 @@ fn cmd_list(cwd: &Path, args: ListArgs) -> Result<(), String> {
         };
         // Bind to Strings first: width specifiers are ignored by custom
         // Display impls that write directly to the formatter.
-        let id = format!("#{}", i.id);
+        let id = format!("#{}", i.id.short(id_len));
         let kind = i.kind.to_string();
         let sev = match i.severity {
             Some(s) => format!("S{s}"),
@@ -487,22 +531,26 @@ fn cmd_list(cwd: &Path, args: ListArgs) -> Result<(), String> {
             Some((first, rest)) => format!(" \u{2192}{first} +{}", rest.len()),
         };
         println!(
-            "{mark} {id:<4} {kind:<4} {sev:<3} {who:<14} {}{}{}{}",
-            i.title, res, thread, refs
+            "{mark} {id:<w$} {kind:<4} {sev:<3} {who:<14} {}{}{}{}",
+            i.title,
+            res,
+            thread,
+            refs,
+            w = id_len + 1
         );
     }
     Ok(())
 }
 
 fn cmd_show(cwd: &Path, args: ShowArgs) -> Result<(), String> {
-    let id = args.id;
     let store = open_store(cwd)?;
-    let item = store
-        .load(id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("no item with id {id}"))?;
+    let (item, len) = find(&store, &args.id)?;
 
-    println!("#{} {} [{}]", item.id, item.title, item.state);
+    println!("#{} {} [{}]", item.id.short(len), item.title, item.state);
+    println!("id:         {}  (uuid {})", item.id, item.id.uuid());
+    if let Some(n) = item.legacy_id {
+        println!("legacy id:  #{n}");
+    }
     println!("kind:       {}", item.kind);
     if !item.author.is_empty() {
         println!("author:     {}", item.author);
@@ -677,10 +725,7 @@ fn plural(n: usize, noun: &str) -> String {
 
 fn cmd_edit(cwd: &Path, args: EditArgs) -> Result<(), String> {
     let store = open_store(cwd)?;
-    let mut item = store
-        .load(args.id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("no item with id {}", args.id))?;
+    let (mut item, len) = find(&store, &args.id)?;
 
     let mut changed = false;
     if let Some(t) = args.title {
@@ -724,17 +769,13 @@ fn cmd_edit(cwd: &Path, args: EditArgs) -> Result<(), String> {
         return Err("nothing to edit — pass at least one field to change".to_string());
     }
     store.save(&mut item).map_err(|e| e.to_string())?;
-    println!("Updated #{}", item.id);
+    println!("Updated #{}", item.id.short(len));
     Ok(())
 }
 
 fn cmd_comment(cwd: &Path, args: CommentArgs) -> Result<(), String> {
-    let id = args.id;
     let store = open_store(cwd)?;
-    let mut item = store
-        .load(id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("no item with id {id}"))?;
+    let (mut item, len) = find(&store, &args.id)?;
 
     let body = match args.body {
         Some(b) => b,
@@ -753,23 +794,25 @@ fn cmd_comment(cwd: &Path, args: CommentArgs) -> Result<(), String> {
         body,
     });
     store.save(&mut item).map_err(|e| e.to_string())?;
-    println!("Added note to #{id} (thread now {} entries)", item.notes.len());
+    println!(
+        "Added note to #{} (thread now {} entries)",
+        item.id.short(len),
+        item.notes.len()
+    );
     Ok(())
 }
 
 fn cmd_link(cwd: &Path, args: LinkArgs) -> Result<(), String> {
     let store = open_store(cwd)?;
-    let mut item = store
-        .load(args.id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("no item with id {}", args.id))?;
+    let (mut item, len) = find(&store, &args.id)?;
 
     // Linking the same issue twice is a mistake rather than a no-op: the
     // second one almost always means a typo in the id.
     if item.remotes.iter().any(|r| r.same_target(&args.reference)) {
         return Err(format!(
             "#{} is already linked to {}",
-            item.id, args.reference
+            item.id.short(len),
+            args.reference
         ));
     }
 
@@ -778,16 +821,13 @@ fn cmd_link(cwd: &Path, args: LinkArgs) -> Result<(), String> {
     let label = reference.to_string();
     item.remotes.push(reference);
     store.save(&mut item).map_err(|e| e.to_string())?;
-    println!("Linked #{} \u{2192} {label}", item.id);
+    println!("Linked #{} \u{2192} {label}", item.id.short(len));
     Ok(())
 }
 
 fn cmd_unlink(cwd: &Path, args: UnlinkArgs) -> Result<(), String> {
     let store = open_store(cwd)?;
-    let mut item = store
-        .load(args.id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("no item with id {}", args.id))?;
+    let (mut item, len) = find(&store, &args.id)?;
 
     if args.all {
         if args.reference.is_some() {
@@ -795,12 +835,12 @@ fn cmd_unlink(cwd: &Path, args: UnlinkArgs) -> Result<(), String> {
         }
         let count = item.remotes.len();
         if count == 0 {
-            return Err(format!("#{} has no remote references", item.id));
+            return Err(format!("#{} has no remote references", item.id.short(len)));
         }
         item.remotes.clear();
         store.save(&mut item).map_err(|e| e.to_string())?;
         let plural = if count == 1 { "reference" } else { "references" };
-        println!("Unlinked {count} {plural} from #{}", item.id);
+        println!("Unlinked {count} {plural} from #{}", item.id.short(len));
         return Ok(());
     }
 
@@ -808,48 +848,62 @@ fn cmd_unlink(cwd: &Path, args: UnlinkArgs) -> Result<(), String> {
         .reference
         .ok_or("pass a reference to unlink, or --all to drop every one")?;
     let Some(pos) = item.remotes.iter().position(|r| r.same_target(&reference)) else {
-        return Err(format!("#{} is not linked to {reference}", item.id));
+        return Err(format!("#{} is not linked to {reference}", item.id.short(len)));
     };
     item.remotes.remove(pos);
     store.save(&mut item).map_err(|e| e.to_string())?;
-    println!("Unlinked {reference} from #{}", item.id);
+    println!("Unlinked {reference} from #{}", item.id.short(len));
     Ok(())
 }
 
 fn cmd_close(cwd: &Path, args: CloseArgs) -> Result<(), String> {
     let store = open_store(cwd)?;
-    let mut item = store
-        .load(args.id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("no item with id {}", args.id))?;
+    let (mut item, len) = find(&store, &args.id)?;
     item.state = State::Closed;
     item.resolution = Some(args.resolution);
     store.save(&mut item).map_err(|e| e.to_string())?;
-    println!("Closed #{} ({})", item.id, args.resolution);
+    println!("Closed #{} ({})", item.id.short(len), args.resolution);
     Ok(())
 }
 
-fn cmd_reopen(cwd: &Path, id: u64) -> Result<(), String> {
+fn cmd_reopen(cwd: &Path, id: &str) -> Result<(), String> {
     let store = open_store(cwd)?;
-    let mut item = store
-        .load(id)
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| format!("no item with id {id}"))?;
+    let (mut item, len) = find(&store, id)?;
     item.state = State::Open;
     item.resolution = None;
     store.save(&mut item).map_err(|e| e.to_string())?;
-    println!("Reopened #{id}");
+    println!("Reopened #{}", item.id.short(len));
     Ok(())
 }
 
-fn cmd_delete(cwd: &Path, id: u64) -> Result<(), String> {
+fn cmd_delete(cwd: &Path, id: &str) -> Result<(), String> {
     let store = open_store(cwd)?;
-    if store.delete(id).map_err(|e| e.to_string())? {
-        println!("Deleted #{id}");
-        Ok(())
-    } else {
-        Err(format!("no item with id {id}"))
+    let (item, len) = find(&store, id)?;
+    store.delete(&item.id).map_err(|e| e.to_string())?;
+    println!("Deleted #{}: {}", item.id.short(len), item.title);
+    Ok(())
+}
+
+fn cmd_migrate(cwd: &Path, dry_run: bool) -> Result<(), String> {
+    let store = discover_store(cwd)?;
+    let moved = store.migrate(dry_run).map_err(|e| e.to_string())?;
+    if moved.is_empty() {
+        println!("Nothing to migrate: every item already has a collision-free id.");
+        return Ok(());
     }
+    let (_, len) = load_with_id_len(&store)?;
+    for m in &moved {
+        let how = if m.merged { "  (merged with the copy already migrated)" } else { "" };
+        println!("#{} \u{2192} #{}  {}{how}", m.legacy_id, m.id.short(len), m.title);
+    }
+    let count = plural(moved.len(), "item");
+    if dry_run {
+        println!("\nWould migrate {count}. Run `bugs migrate` to apply.");
+    } else {
+        println!("\nMigrated {count}. Old numbers still work: `bugs show 7` finds the item that was #7.");
+        println!("Commit .bugs/ to share the change.");
+    }
+    Ok(())
 }
 
 fn cmd_config_backend(cwd: &Path, command: BackendCommand) -> Result<(), String> {
@@ -919,7 +973,7 @@ fn cmd_config_backend(cwd: &Path, command: BackendCommand) -> Result<(), String>
             }
             let path = cfg.save(&bugs_dir)?;
             println!("Added backend '{alias}' to {}", path.display());
-            println!("Reference its issues as {alias}#<id>, e.g. `bugs link 1 {alias}#4821`.");
+            println!("Reference its issues as {alias}#<id>, e.g. `bugs link <item-id> {alias}#4821`.");
             if std::env::var(&token_env).is_ok_and(|v| !v.trim().is_empty()) {
                 println!("Token: {token_env} is set.");
             } else {

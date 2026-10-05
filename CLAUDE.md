@@ -11,7 +11,7 @@ to you and not to the human you're working with:
 
 ```sh
 BUGS_AUTHOR="Claude (agent) <agent@bug-catcher>" bugs new "Null deref in store::save" -k bug
-BUGS_AUTHOR="Claude (agent) <agent@bug-catcher>" bugs comment 4 "Reproduced with a zero-byte file"
+BUGS_AUTHOR="Claude (agent) <agent@bug-catcher>" bugs comment k7q2 "Reproduced with a zero-byte file"
 ```
 
 `BUGS_AUTHOR` sits at the top of the author-resolution order (see

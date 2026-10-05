@@ -1,15 +1,33 @@
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 
+use crate::id::{self, ItemId};
 use crate::model::Item;
 
 /// Name of the data directory created in (or found above) the working dir.
 pub const DATA_DIR: &str = ".bugs";
 const ITEMS_SUBDIR: &str = "items";
+
+/// File inside `.bugs` recording the on-disk format version.
+const VERSION_FILE: &str = "version";
+
+/// The format this build writes. 1 was integer ids (and had no version file);
+/// 2 is UUID ids.
+pub const FORMAT_VERSION: u32 = 2;
+
+/// One item moved by [`Store::migrate`].
+pub struct Migrated {
+    pub legacy_id: u64,
+    pub id: ItemId,
+    pub title: String,
+    /// The item was already on disk under its new id (migrated on another
+    /// branch), so the two copies were combined rather than renamed.
+    pub merged: bool,
+}
 
 /// A cheap summary of the items directory, used to notice when something on
 /// disk changed (a CLI command in another terminal, a second TUI, a `git pull`)
@@ -55,7 +73,12 @@ impl Store {
         let root = dir.join(DATA_DIR);
         let items_dir = root.join(ITEMS_SUBDIR);
         fs::create_dir_all(&items_dir)?;
-        Ok(Store { root, items_dir })
+        let store = Store { root, items_dir };
+        // Re-running `init` over an old tracker mustn't claim it's current.
+        if !store.root.join(VERSION_FILE).exists() && store.legacy_count() == 0 {
+            store.write_version()?;
+        }
+        Ok(store)
     }
 
     /// Locate an existing `.bugs` directory by walking up from `start`.
@@ -81,13 +104,38 @@ impl Store {
         &self.root
     }
 
-    fn item_path(&self, id: u64) -> PathBuf {
+    fn item_path(&self, id: &ItemId) -> PathBuf {
         self.items_dir.join(format!("{id}.toml"))
     }
 
-    /// Load every item, sorted by id ascending.
+    /// The on-disk format version: the number in `.bugs/version`, or 1 for a
+    /// tracker from before that file existed (integer ids).
+    pub fn format_version(&self) -> io::Result<u32> {
+        match fs::read_to_string(self.root.join(VERSION_FILE)) {
+            Ok(text) => text.trim().parse().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unreadable {}/{VERSION_FILE}: {:?}", self.root.display(), text.trim()),
+                )
+            }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(1),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn write_version(&self) -> io::Result<()> {
+        fs::write(self.root.join(VERSION_FILE), format!("{FORMAT_VERSION}\n"))
+    }
+
+    /// Load every item, oldest first.
+    ///
+    /// Old-style `<number>.toml` files load alongside new ones, under the id
+    /// they will migrate to (see [`parse_item`]). If an item exists both ways —
+    /// a branch from before the migration merged into one after it — the two
+    /// copies are combined with [`Item::merge`], so callers only ever see each
+    /// id once, and writing the item back finishes the migration.
     pub fn load_all(&self) -> io::Result<Vec<Item>> {
-        let mut items = Vec::new();
+        let mut items: Vec<Item> = Vec::new();
         let entries = match fs::read_dir(&self.items_dir) {
             Ok(e) => e,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(items),
@@ -99,54 +147,118 @@ impl Store {
                 continue;
             }
             let text = fs::read_to_string(&path)?;
-            match toml::from_str::<Item>(&text) {
-                Ok(item) => items.push(item),
-                Err(e) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("failed to parse {}: {e}", path.display()),
-                    ))
+            let item = parse_item(&path, &text).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("failed to parse {}: {e}", path.display()),
+                )
+            })?;
+            match items.iter().position(|i| i.id == item.id) {
+                Some(pos) => {
+                    let existing = items.swap_remove(pos);
+                    items.push(existing.merge(item));
                 }
+                None => items.push(item),
             }
         }
-        items.sort_by_key(|i| i.id);
+        items.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
         Ok(items)
     }
 
     /// Load a single item by id.
-    pub fn load(&self, id: u64) -> io::Result<Option<Item>> {
-        let path = self.item_path(id);
-        match fs::read_to_string(&path) {
-            Ok(text) => toml::from_str::<Item>(&text)
-                .map(Some)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string())),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
+    pub fn load(&self, id: &ItemId) -> io::Result<Option<Item>> {
+        Ok(self.load_all()?.into_iter().find(|i| &i.id == id))
     }
 
     /// Persist an item, stamping `updated_at`.
     pub fn save(&self, item: &mut Item) -> io::Result<()> {
         item.updated_at = Utc::now();
-        let text = toml::to_string_pretty(item)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        fs::write(self.item_path(item.id), text)
+        self.write(item)
     }
 
-    /// Delete an item by id. Returns true if a file was removed.
-    pub fn delete(&self, id: u64) -> io::Result<bool> {
-        let path = self.item_path(id);
-        match fs::remove_file(&path) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e),
+    /// Write an item to its file as-is. An item read from an old-style file
+    /// moves to its new name here, which is all migrating one item takes.
+    fn write(&self, item: &mut Item) -> io::Result<()> {
+        fs::write(self.item_path(&item.id), serialize(item)?)?;
+        if let Some(old) = item.legacy_file.take() {
+            remove_if_present(&old)?;
+        }
+        Ok(())
+    }
+
+    /// Write a brand-new item. Never overwrites: on the (astronomically
+    /// unlikely) chance its id is already on disk, it draws a fresh one.
+    pub fn create(&self, item: &mut Item) -> io::Result<()> {
+        item.updated_at = Utc::now();
+        loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(self.item_path(&item.id))
+            {
+                Ok(mut file) => return file.write_all(serialize(item)?.as_bytes()),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => item.id = ItemId::new(),
+                Err(e) => return Err(e),
+            }
         }
     }
 
-    /// Compute the next id: one past the current maximum on disk.
-    pub fn next_id(&self) -> io::Result<u64> {
-        let max = self.load_all()?.iter().map(|i| i.id).max().unwrap_or(0);
-        Ok(max + 1)
+    /// Delete an item by id — every file it lives in, old-style or new.
+    /// Returns true if anything was removed.
+    pub fn delete(&self, id: &ItemId) -> io::Result<bool> {
+        let legacy = self.load(id)?.and_then(|i| i.legacy_file);
+        let mut removed = remove_if_present(&self.item_path(id))?;
+        if let Some(old) = legacy {
+            removed |= remove_if_present(&old)?;
+        }
+        Ok(removed)
+    }
+
+    /// How many item files still use the old `<number>.toml` naming. Only
+    /// looks at file names, so it's cheap enough to check on every command.
+    pub fn legacy_count(&self) -> usize {
+        let Ok(entries) = fs::read_dir(&self.items_dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter(|e| {
+                let path = e.path();
+                path.extension().and_then(|x| x.to_str()) == Some("toml")
+                    && path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            })
+            .count()
+    }
+
+    /// Move every old-style item file to its new id, and mark the tracker as
+    /// the current format. With `dry_run`, only reports what would happen.
+    ///
+    /// Safe to run any number of times, on any branch: the new ids are derived
+    /// from the old items rather than drawn at random, and an item that has
+    /// already been migrated elsewhere is merged with, not duplicated.
+    pub fn migrate(&self, dry_run: bool) -> io::Result<Vec<Migrated>> {
+        let mut report = Vec::new();
+        for mut item in self.load_all()? {
+            if item.legacy_file.is_none() {
+                continue;
+            }
+            report.push(Migrated {
+                legacy_id: item.legacy_id.unwrap_or_default(),
+                id: item.id,
+                title: item.title.clone(),
+                merged: self.item_path(&item.id).exists(),
+            });
+            if !dry_run {
+                self.write(&mut item)?;
+            }
+        }
+        if !dry_run {
+            self.write_version()?;
+        }
+        Ok(report)
     }
 
     /// A cheap [`DirFingerprint`] of the items directory: name, size and mtime
@@ -181,28 +293,125 @@ impl Store {
     }
 }
 
+fn serialize(item: &Item) -> io::Result<String> {
+    toml::to_string_pretty(item).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+}
+
+fn remove_if_present(path: &Path) -> io::Result<bool> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Parse one item file, read from `path`.
+///
+/// A file from before the UUID migration has `id = <integer>`. It loads under
+/// the id it migrates to ([`ItemId::from_legacy`]), with the number kept as
+/// `legacy_id` and the file remembered in `legacy_file` so the next write
+/// moves it.
+pub fn parse_item(path: &Path, text: &str) -> Result<Item, String> {
+    let mut table: toml::Table = text.parse().map_err(|e: toml::de::Error| e.to_string())?;
+    let legacy = match table.get("id") {
+        Some(toml::Value::Integer(n)) => {
+            let n = u64::try_from(*n).map_err(|_| format!("negative id {n}"))?;
+            let created: DateTime<Utc> = table
+                .get("created_at")
+                .cloned()
+                .ok_or("missing created_at")?
+                .try_into()
+                .map_err(|e: toml::de::Error| e.to_string())?;
+            let id = ItemId::from_legacy(n, created);
+            table.insert("id".into(), toml::Value::String(id.to_string()));
+            table.insert("legacy_id".into(), toml::Value::Integer(n as i64));
+            true
+        }
+        _ => false,
+    };
+    let mut item: Item = table.try_into().map_err(|e: toml::de::Error| e.to_string())?;
+    if legacy {
+        item.legacy_file = Some(path.to_path_buf());
+    }
+    Ok(item)
+}
+
+/// Find the item a user means by `query`, the way they'd type it in a command:
+///
+/// * a prefix of the item's id (`k7q2`), optionally written `#k7q2`;
+/// * the full id, or the id as a standard UUID;
+/// * an old-style number (`7`, `#7`), matched against `legacy_id`.
+///
+/// Ambiguity is an error listing the candidates, never a guess.
+pub fn resolve<'a>(items: &'a [Item], query: &str) -> Result<&'a Item, String> {
+    let q = query.trim();
+    let q = q.strip_prefix('#').unwrap_or(q);
+    if q.is_empty() {
+        return Err("empty item id".to_string());
+    }
+    let not_found = || format!("no item with id {query}");
+
+    // Old numbers first: an all-digit query is far more likely to be a `#7`
+    // from a commit message than a prefix, and abbreviations are never printed
+    // all-digit (see `ItemId::short`), so the two can't be confused.
+    if q.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(n) = q.parse::<u64>() {
+            let hits: Vec<&Item> = items.iter().filter(|i| i.legacy_id == Some(n)).collect();
+            match hits.len() {
+                0 => {}
+                1 => return Ok(hits[0]),
+                _ => {
+                    return Err(candidates(
+                        items,
+                        &hits,
+                        &format!(
+                            "#{n} was used by more than one item before ids became unique; pick one:"
+                        ),
+                    ))
+                }
+            }
+        }
+    }
+
+    if let Ok(id) = q.parse::<ItemId>() {
+        if let Some(item) = items.iter().find(|i| i.id == id) {
+            return Ok(item);
+        }
+    }
+
+    let prefix = id::normalize(q).ok_or_else(not_found)?;
+    let hits: Vec<&Item> = items
+        .iter()
+        .filter(|i| i.id.to_string().starts_with(&prefix))
+        .collect();
+    match hits.len() {
+        0 => Err(not_found()),
+        1 => Ok(hits[0]),
+        _ => Err(candidates(
+            items,
+            &hits,
+            &format!("id '{q}' matches more than one item; use more characters:"),
+        )),
+    }
+}
+
+fn candidates(items: &[Item], hits: &[&Item], headline: &str) -> String {
+    let len = id::abbrev_len(items.iter().map(|i| &i.id));
+    let mut out = headline.to_string();
+    for item in hits {
+        out.push_str(&format!("\n  #{}  {}", item.id.short(len), item.title));
+    }
+    out
+}
+
 #[cfg(test)]
 mod fingerprint_tests {
     use super::*;
-    use crate::model::{Item, Kind, State};
+    use crate::model::{Item, Kind};
     use std::env;
 
-    fn item(id: u64) -> Item {
-        let now = Utc::now();
-        Item {
-            id,
-            kind: Kind::Bug,
-            title: format!("item {id}"),
-            description: String::new(),
-            author: String::new(),
-            severity: None,
-            state: State::Open,
-            resolution: None,
-            created_at: now,
-            updated_at: now,
-            remotes: Vec::new(),
-            notes: Vec::new(),
-        }
+    fn item(n: u64) -> Item {
+        Item::new(Kind::Bug, format!("item {n}"), String::new())
     }
 
     /// A fresh temp directory unique to this test run.
@@ -224,12 +433,13 @@ mod fingerprint_tests {
         assert_ne!(empty, one, "adding a file must change the fingerprint");
 
         // A second item moves it again.
-        store.save(&mut item(2)).unwrap();
+        let mut second = item(2);
+        store.save(&mut second).unwrap();
         let two = store.fingerprint();
         assert_ne!(one, two, "a second file must change the fingerprint");
 
         // Deleting returns to the one-item count (and thus a different print).
-        store.delete(2).unwrap();
+        store.delete(&second.id).unwrap();
         assert_ne!(two, store.fingerprint(), "deleting must change the fingerprint");
 
         // Recomputing over an unchanged directory is stable.
@@ -257,7 +467,7 @@ mod fingerprint_tests {
 
         // Rewrite #1 with more content, then wind its mtime back to where it
         // was — the file is different, but no timestamp in the directory grew.
-        let path = store.item_path(1);
+        let path = store.item_path(&first.id);
         let stamp = fs::metadata(&path).unwrap().modified().unwrap();
         first.title = "a substantially longer title than it had before".into();
         store.save(&mut first).unwrap();
@@ -288,7 +498,7 @@ mod fingerprint_tests {
 
         let mut only = item(1);
         store.save(&mut only).unwrap();
-        let path = store.item_path(1);
+        let path = store.item_path(&only.id);
         let stamp = fs::metadata(&path).unwrap().modified().unwrap();
         let before = store.fingerprint();
 
@@ -332,5 +542,207 @@ mod fingerprint_tests {
         let file = fs::OpenOptions::new().write(true).open(path).unwrap();
         file.set_modified(stamp).unwrap();
         file.sync_all().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod id_tests {
+    use super::*;
+    use crate::model::{Item, Kind, Note};
+    use std::env;
+
+    fn temp_store(tag: &str) -> (PathBuf, Store) {
+        let dir = env::temp_dir().join(format!("bugcat-id-{tag}-{}", std::process::id()));
+        fs::remove_dir_all(&dir).ok();
+        let store = Store::init(&dir).unwrap();
+        (dir, store)
+    }
+
+    /// An item file as the integer-id format wrote it.
+    fn write_legacy(store: &Store, n: u64, title: &str, created: &str) -> PathBuf {
+        let path = store.items_dir.join(format!("{n}.toml"));
+        fs::write(
+            &path,
+            format!(
+                "id = {n}\nkind = \"bug\"\ntitle = \"{title}\"\nstate = \"open\"\n\
+                 created_at = \"{created}\"\nupdated_at = \"{created}\"\n"
+            ),
+        )
+        .unwrap();
+        path
+    }
+
+    fn files(store: &Store) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(&store.items_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn resolves_prefixes_full_ids_uuids_and_old_numbers() {
+        let mut a = Item::new(Kind::Bug, "a".into(), String::new());
+        a.id = "k7q2c9fhw4tam1x8v0bd3r6pzm".parse().unwrap();
+        a.legacy_id = Some(7);
+        let mut b = Item::new(Kind::Bug, "b".into(), String::new());
+        b.id = "k7x90000000000000000000000".parse().unwrap();
+        let items = vec![a.clone(), b.clone()];
+
+        assert_eq!(resolve(&items, "k7q").unwrap().id, a.id);
+        assert_eq!(resolve(&items, "#K7Q2").unwrap().id, a.id, "case and # don't matter");
+        assert_eq!(resolve(&items, &a.id.to_string()).unwrap().id, a.id);
+        assert_eq!(resolve(&items, &a.id.uuid().to_string()).unwrap().id, a.id);
+        assert_eq!(resolve(&items, "7").unwrap().id, a.id);
+        assert_eq!(resolve(&items, "#7").unwrap().id, a.id);
+
+        let err = resolve(&items, "k7").unwrap_err();
+        assert!(err.contains("more than one") && err.contains("a") && err.contains("b"), "{err}");
+        assert!(resolve(&items, "zz").unwrap_err().contains("no item"));
+        assert!(resolve(&items, "8").unwrap_err().contains("no item"));
+        assert!(resolve(&items, "").is_err());
+    }
+
+    #[test]
+    fn an_old_number_two_items_shared_is_ambiguous() {
+        let mut a = Item::new(Kind::Bug, "from laptop".into(), String::new());
+        a.legacy_id = Some(7);
+        let mut b = Item::new(Kind::Bug, "from desktop".into(), String::new());
+        b.legacy_id = Some(7);
+        let err = resolve(&[a, b], "7").unwrap_err();
+        assert!(err.contains("from laptop") && err.contains("from desktop"), "{err}");
+    }
+
+    #[test]
+    fn create_never_overwrites() {
+        let (dir, store) = temp_store("create");
+        let mut first = Item::new(Kind::Bug, "first".into(), String::new());
+        store.create(&mut first).unwrap();
+        let mut second = Item::new(Kind::Bug, "second".into(), String::new());
+        second.id = first.id;
+        store.create(&mut second).unwrap();
+        assert_ne!(second.id, first.id, "a clashing id is redrawn");
+        assert_eq!(store.load(&first.id).unwrap().unwrap().title, "first");
+        assert_eq!(store.load_all().unwrap().len(), 2);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn old_and_new_files_load_together_and_migrate() {
+        let (dir, store) = temp_store("migrate");
+        fs::remove_file(store.root.join(VERSION_FILE)).unwrap();
+        let t = "2026-07-12T22:43:19.966292556Z";
+        write_legacy(&store, 1, "old one", t);
+        let mut fresh = Item::new(Kind::Todo, "new one".into(), String::new());
+        store.create(&mut fresh).unwrap();
+
+        assert_eq!(store.format_version().unwrap(), 1);
+        assert_eq!(store.legacy_count(), 1);
+        let items = store.load_all().unwrap();
+        assert_eq!(items.len(), 2);
+        let old = items.iter().find(|i| i.legacy_id == Some(1)).unwrap();
+        let created = DateTime::parse_from_rfc3339(t).unwrap().with_timezone(&Utc);
+        assert_eq!(old.id, ItemId::from_legacy(1, created));
+
+        let dry = store.migrate(true).unwrap();
+        assert_eq!(dry.len(), 1);
+        assert_eq!(store.legacy_count(), 1, "a dry run touches nothing");
+
+        let done = store.migrate(false).unwrap();
+        assert_eq!(done.len(), 1);
+        assert!(!done[0].merged);
+        assert_eq!(store.legacy_count(), 0);
+        assert_eq!(store.format_version().unwrap(), FORMAT_VERSION);
+        let migrated = store.load(&old.id).unwrap().unwrap();
+        assert_eq!(migrated.title, "old one");
+        assert_eq!(migrated.legacy_id, Some(1));
+        assert_eq!(migrated.updated_at, old.updated_at, "migrating isn't an edit");
+        assert_eq!(files(&store).len(), 2);
+
+        assert!(store.migrate(false).unwrap().is_empty(), "re-running is a no-op");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A branch from before the migration still has `3.toml`, with a note
+    /// added there; merged into a migrated main, both copies are on disk.
+    #[test]
+    fn a_reappearing_old_file_is_merged_not_duplicated() {
+        let (dir, store) = temp_store("remerge");
+        let t = "2026-07-12T22:43:19.966292556Z";
+        let old_path = write_legacy(&store, 3, "shared", t);
+        let before = fs::read_to_string(&old_path).unwrap();
+        store.migrate(false).unwrap();
+
+        // Main adds a note to the migrated copy...
+        let id = store.load_all().unwrap()[0].id;
+        let mut on_main = store.load(&id).unwrap().unwrap();
+        on_main.notes.push(Note {
+            timestamp: Utc::now(),
+            author: String::new(),
+            body: "from main".into(),
+        });
+        store.save(&mut on_main).unwrap();
+
+        // ...and the old branch's copy, with its own note, comes back.
+        fs::write(
+            &old_path,
+            format!("{before}\n[[notes]]\ntimestamp = \"{t}\"\nbody = \"from old branch\"\n"),
+        )
+        .unwrap();
+
+        let items = store.load_all().unwrap();
+        assert_eq!(items.len(), 1, "one item, not two");
+        assert_eq!(items[0].notes.len(), 2);
+
+        let report = store.migrate(false).unwrap();
+        assert_eq!(report.len(), 1);
+        assert!(report[0].merged);
+        assert_eq!(files(&store), vec![format!("{id}.toml")]);
+        let bodies: Vec<_> = store.load(&id).unwrap().unwrap().notes.into_iter().map(|n| n.body).collect();
+        assert_eq!(bodies, ["from old branch", "from main"]);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Two branches both filed a #7 under the old scheme — the collision this
+    /// whole change exists for. Migration has to keep both.
+    #[test]
+    fn colliding_old_numbers_get_distinct_ids() {
+        let (dir, store) = temp_store("collide");
+        write_legacy(&store, 7, "laptop's #7", "2026-07-12T22:43:19Z");
+        // The other branch's #7 arrives under a different name (a rename
+        // made while resolving the merge conflict).
+        let other = write_legacy(&store, 77, "desktop's #7", "2026-07-13T09:00:00Z");
+        let text = fs::read_to_string(&other).unwrap().replace("id = 77", "id = 7");
+        fs::write(&other, text).unwrap();
+
+        store.migrate(false).unwrap();
+        let items = store.load_all().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_ne!(items[0].id, items[1].id);
+        assert!(resolve(&items, "7").unwrap_err().contains("more than one"));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn deleting_an_unmigrated_item_removes_its_old_file() {
+        let (dir, store) = temp_store("delete");
+        write_legacy(&store, 2, "doomed", "2026-07-12T22:43:19Z");
+        let id = store.load_all().unwrap()[0].id;
+        assert!(store.delete(&id).unwrap());
+        assert!(files(&store).is_empty());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn saving_an_unmigrated_item_moves_it() {
+        let (dir, store) = temp_store("lazy");
+        write_legacy(&store, 4, "touched", "2026-07-12T22:43:19Z");
+        let mut item = store.load_all().unwrap().remove(0);
+        item.title = "edited".into();
+        store.save(&mut item).unwrap();
+        assert_eq!(files(&store), vec![format!("{}.toml", item.id)]);
+        assert_eq!(store.load(&item.id).unwrap().unwrap().legacy_id, Some(4));
+        fs::remove_dir_all(&dir).ok();
     }
 }

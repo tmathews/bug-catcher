@@ -20,6 +20,7 @@ use ratatui::{backend::CrosstermBackend, Frame, Terminal};
 
 use crate::author;
 use crate::editor;
+use crate::id::{self, ItemId};
 use crate::model::{Item, Kind, Note, Resolution, State};
 use crate::store::{DirFingerprint, Store};
 
@@ -84,7 +85,7 @@ enum Mode {
     /// Typing an incremental filter query (live-applied as you type).
     Search(TextInput),
     /// Awaiting y/n to delete the item with this id.
-    ConfirmDelete(u64),
+    ConfirmDelete(ItemId),
 }
 
 /// A single-line editable buffer with a movable insertion point, shared by the
@@ -250,8 +251,8 @@ fn apply_edit(input: &mut TextInput, key: KeyEvent) -> bool {
 
 /// A deferred action that needs the terminal (to suspend it around `$EDITOR`).
 enum Effect {
-    EditDescription(u64),
-    AddComment(u64),
+    EditDescription(ItemId),
+    AddComment(ItemId),
 }
 
 struct App {
@@ -289,6 +290,9 @@ struct App {
     /// Fingerprint of the items directory as of our last load, so the event
     /// loop can spot changes made outside this session and auto-reload.
     last_fingerprint: DirFingerprint,
+    /// How many characters ids print at, measured over every item on disk
+    /// (not just the filtered list) so an id copied from the screen is unique.
+    id_len: usize,
     quit: bool,
 }
 
@@ -369,6 +373,7 @@ impl App {
             status: HELP.into(),
             pending: None,
             last_fingerprint: DirFingerprint::default(),
+            id_len: id::MIN_ABBREV,
             quit: false,
         };
         app.refresh();
@@ -402,12 +407,13 @@ impl App {
         // leaving no trace. Leaving the old fingerprint in place instead means
         // the next tick simply tries again.
         self.last_fingerprint = fingerprint;
+        self.id_len = id::abbrev_len(items.iter().map(|i| &i.id));
         if !self.show_all {
             items.retain(|i| i.state == State::Open);
         }
         let query = self.active_query().to_lowercase();
         if !query.is_empty() {
-            items.retain(|i| item_matches(i, &query));
+            items.retain(|i| item_matches(i, &query, self.id_len));
         }
         self.items = items;
         if self.selected >= self.items.len() {
@@ -442,7 +448,7 @@ impl App {
         }
     }
 
-    fn selected_id(&self) -> Option<u64> {
+    fn selected_id(&self) -> Option<ItemId> {
         self.items.get(self.selected).map(|i| i.id)
     }
 
@@ -821,10 +827,10 @@ impl App {
         };
         self.mode = Mode::Normal;
         match code {
-            KeyCode::Char('y') => match self.store.delete(id).map_err(|e| e.to_string()) {
+            KeyCode::Char('y') => match self.store.delete(&id).map_err(|e| e.to_string()) {
                 Ok(_) => {
                     self.refresh();
-                    self.status = format!("deleted #{id}");
+                    self.status = format!("deleted #{}", id.short(self.id_len));
                 }
                 Err(e) => self.status = format!("error: {e}"),
             },
@@ -841,16 +847,8 @@ impl App {
         let Some(id) = self.selected_id() else {
             return;
         };
-        let mut item = match self.store.load(id).map_err(|e| e.to_string()) {
-            Ok(Some(item)) => item,
-            Ok(None) => {
-                self.status = format!("#{id} no longer exists");
-                return;
-            }
-            Err(e) => {
-                self.status = format!("error: {e}");
-                return;
-            }
+        let Some(mut item) = self.load_or_warn(id) else {
+            return;
         };
         if let Err(e) = f(&mut item) {
             self.status = format!("error: {e}");
@@ -892,37 +890,17 @@ impl App {
     }
 
     fn create_item(&mut self, title: String) {
-        let id = match self.store.next_id().map_err(|e| e.to_string()) {
-            Ok(id) => id,
-            Err(e) => {
-                self.status = format!("error: {e}");
-                return;
-            }
-        };
-        let now = Utc::now();
-        let mut item = Item {
-            id,
-            kind: Kind::default(),
-            title,
-            description: String::new(),
-            author: author::resolve(&self.cwd).field,
-            severity: None,
-            state: State::Open,
-            resolution: None,
-            created_at: now,
-            updated_at: now,
-            remotes: Vec::new(),
-            notes: Vec::new(),
-        };
-        if let Err(e) = self.store.save(&mut item).map_err(|e| e.to_string()) {
+        let mut item = Item::new(Kind::default(), title, author::resolve(&self.cwd).field);
+        if let Err(e) = self.store.create(&mut item).map_err(|e| e.to_string()) {
             self.status = format!("error: {e}");
             return;
         }
         self.refresh();
+        let id = item.id;
         if let Some(pos) = self.items.iter().position(|i| i.id == id) {
             self.selected = pos;
         }
-        self.status = format!("created #{id}");
+        self.status = format!("created #{}", id.short(self.id_len));
     }
 
     fn handle_effect<B: Backend + Write>(&mut self, terminal: &mut Terminal<B>, effect: Effect) {
@@ -964,11 +942,11 @@ impl App {
         }
     }
 
-    fn load_or_warn(&mut self, id: u64) -> Option<Item> {
-        match self.store.load(id) {
+    fn load_or_warn(&mut self, id: ItemId) -> Option<Item> {
+        match self.store.load(&id) {
             Ok(Some(item)) => Some(item),
             Ok(None) => {
-                self.status = format!("#{id} no longer exists");
+                self.status = format!("#{} no longer exists", id.short(self.id_len));
                 None
             }
             Err(e) => {
@@ -1042,7 +1020,7 @@ impl App {
                 // Bind kind/id to Strings first — width specifiers are ignored by
                 // custom Display impls that write straight to the formatter.
                 let kind = i.kind.to_string();
-                let id = format!("#{}", i.id);
+                let id = format!("#{}", i.id.short(self.id_len));
                 // Two-wide severity cell: "S3" when triaged, blank when not, so
                 // titles stay column-aligned either way.
                 let sev = match i.severity {
@@ -1054,7 +1032,7 @@ impl App {
                     Some((first, [])) => format!(" \u{2192}{first}"),
                     Some((first, rest)) => format!(" \u{2192}{first} +{}", rest.len()),
                 };
-                let left = format!("{mark} {id:<3} {kind:<4} {sev} {}{refs}", i.title);
+                let left = format!("{mark} {id} {kind:<4} {sev} {}{refs}", i.title);
                 row_line(left, author::name_of(&i.author), text_width)
             })
             .collect();
@@ -1099,7 +1077,7 @@ impl App {
 
     fn render_detail(&mut self, f: &mut Frame, area: Rect) {
         let text = match self.items.get(self.selected) {
-            Some(item) => detail_text(item),
+            Some(item) => detail_text(item, self.id_len),
             None => Text::from("No items. Press 'n' to create one."),
         };
 
@@ -1153,7 +1131,7 @@ impl App {
             }
             Mode::Search(buf) => prompt_line("/", buf, "   (Enter to apply, Esc to cancel)"),
             Mode::ConfirmDelete(id) => Line::from(Span::styled(
-                format!("delete #{id}? (y/n)"),
+                format!("delete #{}? (y/n)", id.short(self.id_len)),
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             )),
         };
@@ -1162,12 +1140,21 @@ impl App {
 }
 
 /// Case-insensitive match of an already-lowercased `query` against an item's
-/// id, kind, title, author, description, and remote references.
-fn item_matches(i: &Item, query: &str) -> bool {
+/// id (as shown, in full, and any old number), kind, title, author,
+/// description, and remote references.
+fn item_matches(i: &Item, query: &str, id_len: usize) -> bool {
     let mut hay = format!(
-        "#{} {} {} {} {}",
-        i.id, i.kind, i.title, i.author, i.description
+        "#{} {} {} {} {} {}",
+        i.id.short(id_len),
+        i.id,
+        i.kind,
+        i.title,
+        i.author,
+        i.description
     );
+    if let Some(n) = i.legacy_id {
+        hay.push_str(&format!(" #{n}"));
+    }
     for r in &i.remotes {
         hay.push(' ');
         hay.push_str(&r.to_string());
@@ -1221,11 +1208,11 @@ fn wrapped_rows(text: &str, width: usize) -> usize {
 }
 
 /// Build the multi-line detail view for one item.
-fn detail_text(item: &Item) -> Text<'static> {
+fn detail_text(item: &Item, id_len: usize) -> Text<'static> {
     let mut lines: Vec<Line> = Vec::new();
     lines.push(Line::from(vec![
         Span::styled(
-            format!("#{} ", item.id),
+            format!("#{} ", item.id.short(id_len)),
             Style::default().add_modifier(Modifier::BOLD),
         ),
         Span::styled(
@@ -1357,22 +1344,8 @@ mod list_tests {
     use std::env;
     use std::fs;
 
-    fn item(id: u64) -> Item {
-        let now = Utc::now();
-        Item {
-            id,
-            kind: Kind::Bug,
-            title: format!("item {id}"),
-            description: String::new(),
-            author: String::new(),
-            severity: None,
-            state: State::Open,
-            resolution: None,
-            created_at: now,
-            updated_at: now,
-            remotes: Vec::new(),
-            notes: Vec::new(),
-        }
+    fn item(n: u64) -> Item {
+        Item::new(Kind::Bug, format!("item {n}"), String::new())
     }
 
     /// An app over a throwaway tracker, holding `rows` items and rendering into
@@ -1402,14 +1375,21 @@ mod list_tests {
         fs::remove_dir_all(&dir).ok();
         let store = Store::init(&dir).unwrap();
         let items_dir = dir.join(crate::store::DATA_DIR).join("items");
-        fs::write(items_dir.join("1.toml"), toml::to_string(&item(1)).unwrap()).unwrap();
+        let first = item(1);
+        fs::write(
+            items_dir.join(format!("{}.toml", first.id)),
+            toml::to_string(&first).unwrap(),
+        )
+        .unwrap();
 
         let mut app = App::new(store, dir.clone());
         assert_eq!(app.items.len(), 1);
         let seen = app.last_fingerprint.clone();
 
         // A half-written file: the directory has changed, but it won't parse.
-        fs::write(items_dir.join("2.toml"), "id = 2\nkind = \"bug\"\ntitl").unwrap();
+        let mut second = item(2);
+        let second_path = items_dir.join(format!("{}.toml", second.id));
+        fs::write(&second_path, "id = \"\"\nkind = \"bug\"\ntitl").unwrap();
         app.refresh();
         assert!(app.status.starts_with("error:"), "the failure must surface");
         assert_eq!(
@@ -1418,9 +1398,8 @@ mod list_tests {
         );
 
         // The writer finishes; the very next poll has to pick the item up.
-        let mut second = item(2);
         second.title = "finished writing".into();
-        fs::write(items_dir.join("2.toml"), toml::to_string(&second).unwrap()).unwrap();
+        fs::write(&second_path, toml::to_string(&second).unwrap()).unwrap();
         assert_ne!(
             app.store.fingerprint(),
             app.last_fingerprint,

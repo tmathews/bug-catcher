@@ -25,6 +25,7 @@ dirs = "5"
 ratatui = "0.29"
 ureq = { version = "3.4.2", default-features = false, features = ["rustls", "json"], optional = true }
 serde_json = { version = "1.0.151", optional = true }
+uuid = { version = "1.27.0", features = ["v4", "v5"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

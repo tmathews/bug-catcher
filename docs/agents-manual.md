@@ -72,6 +72,13 @@ bugs show <ID>                # full item + its comment thread
 Filters combine. **Search before filing** — scan `bugs list` for an existing item
 so you don't create a duplicate.
 
+`<ID>` is the short id printed by `bugs list` (e.g. `k7q2`; a leading `#` is
+fine). Any unique prefix of an item's id works, and so does an old-style number
+(`7`) on items migrated from the numeric-id format. Copy ids from `bugs list`
+or `bugs show` output, and never guess or invent one. If a command answers that
+an id "matches more than one item", re-run it with one of the longer ids it
+lists.
+
 ## 4. Update, comment, close
 
 ```sh
@@ -156,5 +163,7 @@ only closes the local item; it does not touch the tracker.
   interactive `$EDITOR` and will hang a non-interactive agent. Always pass the
   text inline with `-d` / a comment body.
 - `bugs tui` is an interactive terminal UI for humans; do not launch it.
+- If commands print `run \`bugs migrate\``, tell the user rather than migrating
+  on your own: migrating renames every item file and is theirs to commit.
 - Commands find the nearest `.bugs/` by walking up from the current directory, so
   they work from any subdirectory. If none exists, `bugs init` creates one.

@@ -53,13 +53,17 @@ bugs delete m3xa
 bugs link k7q2 sc#4821                      # point an item at an external tracker issue
 bugs new "Port the loader" --link sc#4821   # ...or link at creation time
 bugs unlink k7q2 sc#4821                    # drop one reference (--all drops every one)
+
+bugs search rollback                        # search items and project docs together
+bugs docs                                   # list the project's docs (see "Project docs")
+bugs link k7q2 docs/netplay.md#rollback     # point an item at a doc section
 ```
 
 ## Storage layout
 
 ```
 .bugs/
-  config.toml     # project settings: external tracker backends (committed)
+  config.toml     # project settings: tracker backends, doc dirs (committed)
   version         # on-disk format version
   items/
     k7q2c9fhw4tam1x8v0bd3r6pzm.toml
@@ -83,6 +87,10 @@ updated_at = "..."
 [[remote]]              # optional; see "External trackers"
 backend = "sc"
 id = "4821"
+
+[[doc]]                 # optional; see "Project docs"
+path = "docs/netplay.md"
+section = "rollback"
 
 [[notes]]
 timestamp = "..."
@@ -150,6 +158,98 @@ Migration is safe to repeat, and safe on several branches:
    `for d in ~/dev/*/; do (cd "$d" && [ -d .bugs ] && bugs migrate); done`
 3. On other branches and machines, run `bugs migrate` again whenever the note
    appears after a merge or rebase.
+
+## Project docs
+
+Many projects keep design notes, file-format specs and runbooks as markdown in
+a `docs/` directory, next to `.bugs/`. `bugs` doesn't store or own those docs:
+they stay plain files in the repository, readable anywhere a forge renders
+markdown. `bugs` reads them, so items and docs can point at each other in ways
+a tool can follow and check.
+
+```sh
+bugs docs                                   # each doc: title, last change, items tied to it
+bugs docs --stale                           # docs that may be out of date, and why
+bugs docs --markdown                        # a link list to paste into a README
+bugs docs show netplay                      # outline with anchors, items per section
+bugs docs show netplay#rollback             # one section's text, and its items
+bugs docs check                             # broken references (exits 1 on errors)
+bugs docs check --fix                       # rewrite old item numbers to ids
+
+bugs search addcomponent serializable       # items and doc sections together
+bugs search rollback --docs                 # docs only (--items for items only)
+bugs search NRE --items --open -k bug       # filters apply to items
+bugs search overlays --json                 # for scripts and agents
+
+bugs link k7q2 docs/netplay.md#rollback     # point an item at a doc section
+bugs new "Send missing stages" -k todo --link docs/netplay.md
+bugs unlink k7q2 docs/netplay.md            # drop the links to that doc
+
+bugs config docs docs design/notes          # read docs from other directories
+bugs config docs --reset                    # back to docs/
+```
+
+### How docs and items connect
+
+There are three kinds of connection. `bugs show`, `bugs docs show` and
+`bugs close` report all of them.
+
+| Connection | Written where | Example |
+|---|---|---|
+| **cites** | the doc writes an item id | `fixed in #k7q2` |
+| **links** | `bugs link`, stored on the item as `[[doc]]` | `bugs link k7q2 docs/netplay.md#rollback` |
+| **mentions** | an item's text writes a doc path | `see docs/netplay.md#rollback` |
+
+A citation is `#` and an id prefix, the same form `bugs list` prints. It counts
+only when it stands on its own: `SDL#16314`, `C#`, `file.md#anchor` and text in
+code are ignored. Old numbers (`#52`) still resolve to the item that had them;
+`bugs docs check --fix` rewrites them to ids, so the
+[migration](#migrating-a-tracker-from-numeric-ids) doesn't leave docs pointing
+at numbers. `bugs migrate` says when a doc needs it.
+
+A section is addressed by the anchor a forge gives its heading
+(`## Rollback and resync` is `#rollback-and-resync`), so a link means the same
+thing here as in a browser. When linking, a unique prefix or the heading text
+is enough; the full anchor is what gets stored.
+
+A doc link is written as a path (it has a `/` or a `.`), which a backend alias
+never has, so `bugs link` can tell `docs/a.md#x` from `sc#4821`.
+
+### Checking
+
+`bugs docs check` reports, as `path:line: level: message`:
+
+* **errors:** old item numbers in docs, ids that match more than one item,
+  links (`bugs link`) to files or sections that are gone, and relative markdown
+  links to files that don't exist;
+* **warnings:** `#ids` that name no item, a closed item cited under a heading
+  like *Open questions*, *Future work* or *TODO*, item text that mentions a
+  missing doc or section, and markdown links to anchors a page doesn't have.
+
+It exits non-zero only on errors, so it can run in a pre-commit hook or CI.
+
+### Staleness
+
+`bugs docs --stale` lists docs that may be out of date: an item the doc is tied
+to was closed after the doc's last committed change (uncommitted edits count as
+today), or the doc says so in front matter. Front matter is optional, and
+`bugs docs` shows it:
+
+```markdown
+---
+status: obsolete          # or current, draft... (only "obsolete" is acted on)
+verified: 2026-09-21      # when the steps were last run for real
+---
+```
+
+`bugs close` lists the docs that reference the item it just closed.
+
+### Which directories
+
+Docs are the `.md`, `.markdown` and `.txt` files under `docs/` (recursively),
+or under the directories set with `bugs config docs`, stored as
+`docs = [...]` in `.bugs/config.toml`. A doc link may point at any file in the
+project, a top-level `README.md` included.
 
 ## External trackers
 

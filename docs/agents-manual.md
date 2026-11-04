@@ -24,8 +24,9 @@ Without it, `bugs` falls back to the repo's git identity and stamps the item as
 the human — hiding that an agent did the work.
 
 - **Required** on every *writing* command: `new`, `edit`, `comment`, `close`,
-  `reopen`, `delete`.
-- **Not needed** on read-only commands: `list`, `show`, `whoami`.
+  `reopen`, `delete`, `link`, `unlink`.
+- **Not needed** on read-only commands: `list`, `show`, `search`, `docs`,
+  `whoami`.
 - Set it **per command** (inline, as shown below), not exported for the whole
   shell, so it only applies to the calls you make on the user's behalf.
 
@@ -69,8 +70,9 @@ bugs list --mine              # items authored by the resolved identity
 bugs show <ID>                # full item + its comment thread
 ```
 
-Filters combine. **Search before filing** — scan `bugs list` for an existing item
-so you don't create a duplicate.
+Filters combine. **Search before filing**: run `bugs search <words>` (see
+section 6) or scan `bugs list` for an existing item, so you don't create a
+duplicate.
 
 `<ID>` is the short id printed by `bugs list` (e.g. `k7q2`; a leading `#` is
 fine). Any unique prefix of an item's id works, and so does an old-style number
@@ -155,7 +157,54 @@ Read remote issues for context, but do not copy what you find into the local
 item's description or thread — the reference is the record. And `bugs close`
 only closes the local item; it does not touch the tracker.
 
-## 6. Guardrails for agents
+## 6. Project docs
+
+Many projects keep design notes, specs and runbooks as markdown in `docs/`.
+`bugs` reads them (it never stores or moves them), so you can find what a
+project already knows before you change it. When run inside a project,
+`bugs --agents-manual` ends with a list of that project's docs.
+
+```sh
+bugs search rollback state           # items AND doc sections; every term must match
+bugs search NRE --items --open       # only open items (--docs: only docs)
+bugs search overlays --json          # structured results
+
+bugs docs                            # every doc: title, last change, items tied to it
+bugs docs show netplay               # outline with #anchors, items per section
+bugs docs show netplay#rollback      # just that section's text
+```
+
+**Search before you file and before you design.** `bugs search` covers items
+(closed ones too: a fixed bug often explains the code you're reading) and doc
+sections. It doesn't search source code; use ripgrep or your own search tools
+for that. Read a section with `bugs docs show <doc>#<anchor>` rather than the
+whole file.
+
+Connect docs and items so the next reader can follow them:
+
+- In a doc, **cite an item by its id**: `#k7q2`, copied from `bugs list`. Never
+  write an old number (`#52`) or a guessed id.
+- On an item, **link the doc section it concerns**:
+  ```sh
+  BUGS_AUTHOR="Claude (agent) <agent@bug-catcher>" bugs link <ID> docs/netplay.md#rollback
+  ```
+  A unique prefix of the anchor, or the heading text, is enough; `bugs docs
+  show` lists the anchors.
+
+**Keep docs true.** When your change alters what a doc describes, update the
+doc in the same change. `bugs close` lists the docs that reference the item;
+read each one and fix what's now wrong (an *Open questions* entry that's
+answered, a step that changed). After editing docs, run:
+
+```sh
+bugs docs check                      # exits 1 on errors: dangling links, old numbers
+```
+
+Fix what it reports. `bugs docs check --fix` only rewrites old item numbers to
+ids; it changes files, so mention it to the user rather than running it on a
+tree with unrelated edits.
+
+## 7. Guardrails for agents
 
 - **Always** set `BUGS_AUTHOR` on writing commands. Never hand-edit the
   `.bugs/*.toml` files directly.

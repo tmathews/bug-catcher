@@ -25,6 +25,10 @@ pub struct ProjectConfig {
     /// think about it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_backend: Option<String>,
+    /// Directories holding the project's docs, relative to the project root.
+    /// Unset means `docs` (see [`ProjectConfig::docs_dirs`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs: Option<Vec<String>>,
     /// Configured backends, keyed by the alias used in `backend#id`
     /// references. A `BTreeMap` so the file stays in a stable order and
     /// re-saving it produces no spurious diff.
@@ -65,6 +69,14 @@ impl ProjectConfig {
             Err(e) => return Err(format!("could not read {}: {e}", path.display())),
         };
         toml::from_str(&text).map_err(|e| format!("could not parse {}: {e}", path.display()))
+    }
+
+    /// The doc directories in effect: the configured ones, or `docs`.
+    pub fn docs_dirs(&self) -> Vec<String> {
+        match &self.docs {
+            Some(dirs) => dirs.clone(),
+            None => vec![crate::docs::DEFAULT_DIR.to_string()],
+        }
     }
 
     pub fn save(&self, bugs_dir: &Path) -> Result<PathBuf, String> {

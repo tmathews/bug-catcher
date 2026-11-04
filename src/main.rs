@@ -1,10 +1,14 @@
 mod author;
 mod backend;
 mod config;
+mod doccheck;
+mod doccmd;
+mod docs;
 mod editor;
 mod id;
 mod model;
 mod remote;
+mod search;
 #[cfg(feature = "shortcut")]
 mod shortcut;
 mod store;
@@ -13,13 +17,19 @@ mod tui;
 use std::env;
 use std::path::Path;
 use std::process::ExitCode;
+use std::str::FromStr;
 
 use chrono::Utc;
 use clap::{Args, CommandFactory, Parser, Subcommand};
 
 use backend::{ListFilter, RemoteTicket};
 use config::{BackendConfig, ProjectConfig};
-use model::{Item, Kind, Resolution, Severity, State};
+use docs::ItemIndex;
+use doccmd::{
+    cmd_config_docs, cmd_docs, cmd_search, describe_place, doc_lines_for_item, print_doc_number_hint,
+    print_project_docs_for_agents, project_root, DocsCtx,
+};
+use model::{DocLink, Item, Kind, Resolution, Severity, State};
 use remote::RemoteRef;
 use store::Store;
 
@@ -56,10 +66,15 @@ enum Command {
     Edit(EditArgs),
     /// Add a note to an item's thread (omit the body to open your editor)
     Comment(CommentArgs),
-    /// Point an item at an issue in an external tracker (e.g. sc#4821)
+    /// Point an item at a project doc (docs/netplay.md#rollback) or an
+    /// external tracker issue (sc#4821)
     Link(LinkArgs),
-    /// Drop an external tracker reference from an item
+    /// Drop a doc link or external tracker reference from an item
     Unlink(UnlinkArgs),
+    /// Search items and project docs together
+    Search(SearchArgs),
+    /// List, read and check the project's docs
+    Docs(DocsArgs),
     /// Read issues from an external tracker (the only commands that use the network)
     Backend(RemoteArgs),
     /// Close an item, optionally with a resolution
@@ -106,6 +121,14 @@ enum ConfigCommand {
     Backend {
         #[command(subcommand)]
         command: BackendCommand,
+    },
+    /// Show or set the directories holding this project's docs (default: docs)
+    Docs {
+        /// Directories relative to the project root; omit to show the current ones
+        dirs: Vec<String>,
+        /// Go back to the default (docs)
+        #[arg(long, conflicts_with = "dirs")]
+        reset: bool,
     },
 }
 
@@ -176,9 +199,10 @@ struct NewArgs {
     /// Open $EDITOR to write the description (seeded with --description if given)
     #[arg(short, long)]
     edit: bool,
-    /// Point the new item at a remote issue, written backend#id (e.g. sc#4821)
+    /// Point the new item at a doc (docs/netplay.md#rollback) or a remote
+    /// issue (sc#4821); repeatable
     #[arg(long)]
-    link: Option<RemoteRef>,
+    link: Vec<LinkTarget>,
 }
 
 #[derive(Args)]
@@ -294,8 +318,10 @@ struct RemoteShowArgs {
 struct LinkArgs {
     /// Local item id: a prefix such as k7q2, or an old number such as 7
     id: String,
-    /// Remote issue, written backend#id (e.g. sc#4821)
-    reference: RemoteRef,
+    /// A doc, written as a path with an optional section
+    /// (docs/netplay.md#rollback), or a remote issue, written backend#id
+    /// (sc#4821)
+    reference: LinkTarget,
     /// Browse URL for the remote issue, recorded for offline display
     #[arg(long)]
     url: Option<String>,
@@ -305,11 +331,116 @@ struct LinkArgs {
 struct UnlinkArgs {
     /// Local item id: a prefix such as k7q2, or an old number such as 7
     id: String,
-    /// Remote issue to unlink, written backend#id; omit together with --all
-    reference: Option<RemoteRef>,
-    /// Drop every reference on the item
+    /// Doc or remote issue to unlink; a doc path without a section drops every
+    /// link to that doc. Omit together with --all
+    reference: Option<LinkTarget>,
+    /// Drop every doc link and remote reference on the item
     #[arg(long)]
     all: bool,
+}
+
+/// What `bugs link` points an item at.
+#[derive(Clone, Debug)]
+enum LinkTarget {
+    Remote(RemoteRef),
+    Doc(DocLink),
+}
+
+impl FromStr for LinkTarget {
+    type Err = String;
+
+    /// A doc is anything written as a path — it has a `/`, `\` or `.` before
+    /// any `#` — which a backend alias never does, so the two can't be
+    /// confused.
+    fn from_str(s: &str) -> Result<Self, String> {
+        let (path, fragment) = match s.split_once('#') {
+            Some((p, f)) => (p, Some(f)),
+            None => (s, None),
+        };
+        if path.contains(['/', '\\', '.']) {
+            let path = path.replace('\\', "/");
+            return Ok(LinkTarget::Doc(DocLink {
+                path: path.trim_start_matches("./").to_string(),
+                section: fragment.map(docs::slugify).filter(|f| !f.is_empty()),
+            }));
+        }
+        s.parse().map(LinkTarget::Remote).map_err(|e: String| {
+            format!("{e} (a doc is written as a path, e.g. docs/netplay.md#rollback)")
+        })
+    }
+}
+
+#[derive(Args)]
+struct SearchArgs {
+    /// What to find. Every term must appear in a result; quote a phrase to
+    /// keep its words together. Case-insensitive unless a term has a capital
+    #[arg(required = true)]
+    terms: Vec<String>,
+    /// Search only docs
+    #[arg(long, conflicts_with = "items")]
+    docs: bool,
+    /// Search only items
+    #[arg(long)]
+    items: bool,
+    /// Only open items
+    #[arg(long)]
+    open: bool,
+    /// Only items of this kind: bug, todo, or note
+    #[arg(short, long)]
+    kind: Option<Kind>,
+    /// Most results to print of each (items, docs)
+    #[arg(long, default_value_t = 10)]
+    limit: usize,
+    /// Print JSON instead of text
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+#[command(args_conflicts_with_subcommands = true)]
+struct DocsArgs {
+    #[command(subcommand)]
+    command: Option<DocsCommand>,
+    #[command(flatten)]
+    list: DocsListArgs,
+}
+
+#[derive(Subcommand)]
+enum DocsCommand {
+    /// List the project's docs (the default)
+    List(DocsListArgs),
+    /// Show a doc's outline and the items tied to it, or one section's text
+    Show(DocsShowArgs),
+    /// Check references between docs and items; --fix rewrites old item numbers
+    Check(DocsCheckArgs),
+}
+
+#[derive(Args)]
+struct DocsListArgs {
+    /// Only docs that may be out of date: items they reference were closed
+    /// after the doc last changed, or the doc says `status: obsolete`
+    #[arg(long)]
+    stale: bool,
+    /// Print a markdown list of links, for a README
+    #[arg(long, conflicts_with = "json")]
+    markdown: bool,
+    /// Print JSON instead of text
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct DocsShowArgs {
+    /// The doc: a path, a file name, or a unique prefix of one; add #section
+    /// to print that section's text (netplay#rollback)
+    doc: String,
+}
+
+#[derive(Args)]
+struct DocsCheckArgs {
+    /// Rewrite old item numbers in docs (#52) to the items' ids
+    #[arg(long)]
+    fix: bool,
 }
 
 #[derive(Args)]
@@ -349,6 +480,7 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<(), String> {
     if cli.agents_manual {
         print!("{AGENTS_MANUAL}");
+        print_project_docs_for_agents();
         return Ok(());
     }
     // No subcommand (and no --agents-manual): show the normal help and stop.
@@ -367,6 +499,8 @@ fn run(cli: Cli) -> Result<(), String> {
         Command::Comment(args) => cmd_comment(&cwd, args),
         Command::Link(args) => cmd_link(&cwd, args),
         Command::Unlink(args) => cmd_unlink(&cwd, args),
+        Command::Search(args) => cmd_search(&cwd, args),
+        Command::Docs(args) => cmd_docs(&cwd, args),
         Command::Backend(args) => cmd_backend(&cwd, args),
         Command::Close(args) => cmd_close(&cwd, args),
         Command::Reopen { id } => cmd_reopen(&cwd, &id),
@@ -452,11 +586,20 @@ fn cmd_new(cwd: &Path, args: NewArgs) -> Result<(), String> {
     let mut item = Item::new(args.kind, args.title, author::resolve(cwd).field);
     item.description = description;
     item.severity = args.severity;
-    item.remotes = args.link.into_iter().collect();
+    let root = project_root(&store);
+    for target in args.link {
+        match target {
+            LinkTarget::Remote(r) => item.remotes.push(r),
+            LinkTarget::Doc(d) => item.docs.push(docs::canonical_link(&root, cwd, &d)?),
+        }
+    }
     store.create(&mut item).map_err(|e| e.to_string())?;
     let (_, len) = load_with_id_len(&store)?;
     let id = item.id.short(len);
     println!("Created {} #{id}: {}", item.kind, item.title);
+    for d in &item.docs {
+        println!("Linked #{id} \u{2192} {d}");
+    }
     for r in &item.remotes {
         println!("Linked #{id} \u{2192} {r}");
     }
@@ -544,7 +687,8 @@ fn cmd_list(cwd: &Path, args: ListArgs) -> Result<(), String> {
 
 fn cmd_show(cwd: &Path, args: ShowArgs) -> Result<(), String> {
     let store = open_store(cwd)?;
-    let (item, len) = find(&store, &args.id)?;
+    let (items, len) = load_with_id_len(&store)?;
+    let item = store::resolve(&items, &args.id)?.clone();
 
     println!("#{} {} [{}]", item.id.short(len), item.title, item.state);
     println!("id:         {}  (uuid {})", item.id, item.id.uuid());
@@ -563,6 +707,14 @@ fn cmd_show(cwd: &Path, args: ShowArgs) -> Result<(), String> {
     }
     for r in &item.remotes {
         println!("remote:     {}", r.labeled());
+    }
+    // Docs never stop `show`: a broken config or unreadable doc only costs
+    // these lines.
+    if let Ok(ctx) = DocsCtx::load(&store) {
+        let idx = ItemIndex::new(&items);
+        for line in doc_lines_for_item(&ctx, &idx, &item) {
+            println!("{line}");
+        }
     }
     println!("created:    {}", item.created_at.format("%Y-%m-%d %H:%M"));
     println!("updated:    {}", item.updated_at.format("%Y-%m-%d %H:%M"));
@@ -806,17 +958,34 @@ fn cmd_link(cwd: &Path, args: LinkArgs) -> Result<(), String> {
     let store = open_store(cwd)?;
     let (mut item, len) = find(&store, &args.id)?;
 
+    let mut reference = match args.reference {
+        LinkTarget::Remote(r) => r,
+        LinkTarget::Doc(d) => {
+            if args.url.is_some() {
+                return Err("--url is for remote issues; a doc link is its path".to_string());
+            }
+            let link = docs::canonical_link(&project_root(&store), cwd, &d)?;
+            if item.docs.contains(&link) {
+                return Err(format!("#{} is already linked to {link}", item.id.short(len)));
+            }
+            let label = link.to_string();
+            item.docs.push(link);
+            store.save(&mut item).map_err(|e| e.to_string())?;
+            println!("Linked #{} \u{2192} {label}", item.id.short(len));
+            return Ok(());
+        }
+    };
+
     // Linking the same issue twice is a mistake rather than a no-op: the
     // second one almost always means a typo in the id.
-    if item.remotes.iter().any(|r| r.same_target(&args.reference)) {
+    if item.remotes.iter().any(|r| r.same_target(&reference)) {
         return Err(format!(
             "#{} is already linked to {}",
             item.id.short(len),
-            args.reference
+            reference
         ));
     }
 
-    let mut reference = args.reference;
     reference.url = args.url;
     let label = reference.to_string();
     item.remotes.push(reference);
@@ -833,20 +1002,55 @@ fn cmd_unlink(cwd: &Path, args: UnlinkArgs) -> Result<(), String> {
         if args.reference.is_some() {
             return Err("pass either a reference or --all, not both".to_string());
         }
-        let count = item.remotes.len();
+        let count = item.remotes.len() + item.docs.len();
         if count == 0 {
-            return Err(format!("#{} has no remote references", item.id.short(len)));
+            return Err(format!("#{} has no doc links or remote references", item.id.short(len)));
         }
         item.remotes.clear();
+        item.docs.clear();
         store.save(&mut item).map_err(|e| e.to_string())?;
         let plural = if count == 1 { "reference" } else { "references" };
         println!("Unlinked {count} {plural} from #{}", item.id.short(len));
         return Ok(());
     }
 
-    let reference = args
+    let reference = match args
         .reference
-        .ok_or("pass a reference to unlink, or --all to drop every one")?;
+        .ok_or("pass a reference to unlink, or --all to drop every one")?
+    {
+        LinkTarget::Remote(r) => r,
+        LinkTarget::Doc(d) => {
+            // The file may be gone (that's often why a link is dropped), so
+            // fall back to the path as typed when it can't be resolved.
+            let root = project_root(&store);
+            let bare = DocLink { path: d.path.clone(), section: None };
+            let path = docs::canonical_link(&root, cwd, &bare)
+                .map(|l| l.path)
+                .unwrap_or_else(|_| d.path.clone());
+            // Links store full anchors; a prefix still names one if the
+            // section is there to resolve it against.
+            let section = d.section.as_ref().map(|s| {
+                let typed = DocLink { path: path.clone(), section: Some(s.clone()) };
+                docs::canonical_link(&root, cwd, &typed)
+                    .ok()
+                    .and_then(|l| l.section)
+                    .unwrap_or_else(|| s.clone())
+            });
+            let before = item.docs.len();
+            item.docs.retain(|l| !(l.path == path && (section.is_none() || l.section == section)));
+            let removed = before - item.docs.len();
+            if removed == 0 {
+                return Err(format!("#{} is not linked to {d}", item.id.short(len)));
+            }
+            store.save(&mut item).map_err(|e| e.to_string())?;
+            if removed == 1 {
+                println!("Unlinked {d} from #{}", item.id.short(len));
+            } else {
+                println!("Unlinked {removed} links to {path} from #{}", item.id.short(len));
+            }
+            return Ok(());
+        }
+    };
     let Some(pos) = item.remotes.iter().position(|r| r.same_target(&reference)) else {
         return Err(format!("#{} is not linked to {reference}", item.id.short(len)));
     };
@@ -863,6 +1067,27 @@ fn cmd_close(cwd: &Path, args: CloseArgs) -> Result<(), String> {
     item.resolution = Some(args.resolution);
     store.save(&mut item).map_err(|e| e.to_string())?;
     println!("Closed #{} ({})", item.id.short(len), args.resolution);
+
+    // A doc that describes this item as open work, or as a known problem, is
+    // now out of date. Say which ones while the change is fresh.
+    if let (Ok(ctx), Ok((items, _))) = (DocsCtx::load(&store), load_with_id_len(&store)) {
+        let idx = ItemIndex::new(&items);
+        let mut places: Vec<String> = Vec::new();
+        for r in docs::references(&ctx.docs, &idx, &ctx.dirs) {
+            if r.item == item.id && r.doc.is_some() {
+                let place = describe_place(&ctx, &r);
+                if !places.contains(&place) {
+                    places.push(place);
+                }
+            }
+        }
+        if !places.is_empty() {
+            println!("Docs that reference #{}; update them if this changes what they say:", item.id.short(len));
+            for p in places {
+                println!("  {p}");
+            }
+        }
+    }
     Ok(())
 }
 
@@ -889,6 +1114,7 @@ fn cmd_migrate(cwd: &Path, dry_run: bool) -> Result<(), String> {
     let moved = store.migrate(dry_run).map_err(|e| e.to_string())?;
     if moved.is_empty() {
         println!("Nothing to migrate: every item already has a collision-free id.");
+        print_doc_number_hint(&store);
         return Ok(());
     }
     let (_, len) = load_with_id_len(&store)?;
@@ -903,6 +1129,7 @@ fn cmd_migrate(cwd: &Path, dry_run: bool) -> Result<(), String> {
         println!("\nMigrated {count}. Old numbers still work: `bugs show 7` finds the item that was #7.");
         println!("Commit .bugs/ to share the change.");
     }
+    print_doc_number_hint(&store);
     Ok(())
 }
 
@@ -1056,8 +1283,10 @@ fn cmd_config(cwd: &Path, args: ConfigArgs) -> Result<(), String> {
     // bare `bugs config` below writes your personal identity fallback. Two
     // destinations under one command, because they answer to different owners
     // — every message below names the file it touched.
-    if let Some(ConfigCommand::Backend { command }) = args.command {
-        return cmd_config_backend(cwd, command);
+    match args.command {
+        Some(ConfigCommand::Backend { command }) => return cmd_config_backend(cwd, command),
+        Some(ConfigCommand::Docs { dirs, reset }) => return cmd_config_docs(cwd, dirs, reset),
+        None => {}
     }
 
     // With a --name/--email flag, update the stored fallback identity.
@@ -1079,4 +1308,23 @@ fn cmd_config(cwd: &Path, args: ConfigArgs) -> Result<(), String> {
     let resolved = author::resolve(cwd);
     println!("Resolved author: {} (source: {})", resolved.field, resolved.source);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn link_targets_tell_docs_from_remote_issues() {
+        let doc = |s: &str| match s.parse::<LinkTarget>().unwrap() {
+            LinkTarget::Doc(d) => d.to_string(),
+            LinkTarget::Remote(r) => panic!("{s} parsed as remote {r}"),
+        };
+        assert_eq!(doc("docs/netplay.md#Rollback"), "docs/netplay.md#rollback");
+        assert_eq!(doc(r"./docs\a.md"), "docs/a.md");
+        assert_eq!(doc("README.md#"), "README.md");
+        assert!(matches!("sc#4821".parse::<LinkTarget>().unwrap(), LinkTarget::Remote(_)));
+        let err = "nohash".parse::<LinkTarget>().unwrap_err();
+        assert!(err.contains("docs/netplay.md#rollback"), "{err}");
+    }
 }

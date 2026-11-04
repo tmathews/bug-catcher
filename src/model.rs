@@ -181,6 +181,33 @@ pub struct Note {
     pub body: String,
 }
 
+/// A pointer from an item to a project doc, optionally to one section of it.
+///
+/// ```toml
+/// [[doc]]
+/// path = "docs/netplay.md"
+/// section = "rollback"
+/// ```
+///
+/// `path` is relative to the project root (the directory holding `.bugs`),
+/// with forward slashes. `section` is a heading's anchor, or a unique prefix of
+/// one, so a link can survive a heading growing a few words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocLink {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+}
+
+impl fmt::Display for DocLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.section {
+            Some(s) => write!(f, "{}#{s}", self.path),
+            None => f.write_str(&self.path),
+        }
+    }
+}
+
 /// A tracked item: bug, todo, or note.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Item {
@@ -212,6 +239,10 @@ pub struct Item {
     /// arrays of tables land after the scalar fields, where TOML needs them.
     #[serde(default, rename = "remote", skip_serializing_if = "Vec::is_empty")]
     pub remotes: Vec<RemoteRef>,
+    /// Project docs this item points at, serialized as `[[doc]]`. Like
+    /// `remotes`, a pointer only: the doc stays where it is, in the repository.
+    #[serde(default, rename = "doc", skip_serializing_if = "Vec::is_empty")]
+    pub docs: Vec<DocLink>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<Note>,
     /// Set when this item was read from an old-style `<number>.toml` file: the
@@ -238,6 +269,7 @@ impl Item {
             created_at: now,
             updated_at: now,
             remotes: Vec::new(),
+            docs: Vec::new(),
             notes: Vec::new(),
             legacy_file: None,
         }
@@ -265,6 +297,11 @@ impl Item {
         for r in rest.remotes {
             if !base.remotes.iter().any(|b| b.same_target(&r)) {
                 base.remotes.push(r);
+            }
+        }
+        for d in rest.docs {
+            if !base.docs.contains(&d) {
+                base.docs.push(d);
             }
         }
         base.legacy_id = base.legacy_id.or(rest.legacy_id);

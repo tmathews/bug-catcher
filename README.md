@@ -6,14 +6,11 @@ with your project.
 Each item is one TOML file under `.bugs/`, so items diff and merge cleanly in
 git or svn.
 
-## Build
+## Install
 
 ```sh
-cargo build --release
+cargo install --git https://github.com/tmathews/bug-catcher
 ```
-
-The binary is `target/release/bugs`. To build without tracker backends (no
-network code), add `--no-default-features`.
 
 ## Usage
 
@@ -47,20 +44,8 @@ Run `bugs <command> --help` for every option.
 * severity: `0` (most important) to `5` (least). Items without one show as `S-`.
 * resolution: `fixed`, `wont-fix`, `duplicate`, `invalid` or `done`.
 
-## Item ids
-
-Each item has a random UUID, written as 26 base32 characters. Random ids let
-several branches, machines and people file items at once without collisions.
-
-You name an item by any unique prefix, like a git hash. `bugs list` prints the
-shortest one (at least four characters):
-
-```sh
-bugs show k7q2
-```
-
-When a prefix matches more than one item, `bugs` lists the matches and does
-nothing.
+You name an item by any unique prefix of its id, like a git hash. `bugs list`
+prints the shortest one.
 
 The file format is described in [docs/storage.md](docs/storage.md).
 
@@ -162,7 +147,7 @@ filter prompts support the usual line-editing keys (`Ctrl+W`, `Ctrl+U`,
 You can click and scroll with the mouse. To select text with your terminal,
 hold `Shift` while you drag.
 
-## Authors
+## Authoring
 
 Each item and note records who wrote it. `bugs` picks the first of:
 
@@ -177,8 +162,8 @@ Check which one applies with:
 bugs whoami
 ```
 
-The fallback identity lives in your OS config directory
-(`~/.config/bug-catcher/config.toml` on Linux), not in `.bugs/`.
+The fallback identity lives in your OS config directory, not in `.bugs/`. Print
+its path with `bugs config`.
 
 ### AI agents
 

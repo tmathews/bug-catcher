@@ -3,6 +3,7 @@ name = "bug-catcher"
 version = "0.5.0"
 edition = "2021"
 description = "A tiny file-based task/bug tracker you can commit alongside your project"
+license = "MIT"
 
 [[bin]]
 name = "bugs"

@@ -182,3 +182,7 @@ Print the full agent guide with `bugs --agents-manual`. Point your project's
 
 `--edit` and `bugs comment` without text open `$VISUAL`, then `$EDITOR`, then
 `vi`. Lines that start with `#` are removed from what you save.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
